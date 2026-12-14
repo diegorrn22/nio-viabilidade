@@ -1,0 +1,193 @@
+"""NIO Fibra — página de viabilidade com consulta DFV integrada.
+
+O cliente digita CEP + número, a página consulta o DFV no servidor
+(POST com sessão/CSRF, como o navegador faria), mostra se deu
+viabilidade ali mesmo e, em seguida, pede só CPF, e-mail e plano.
+O envio abre o WhatsApp do vendedor com tudo preenchido.
+
+Deploy: qualquer host Python (Railway, Render, Fly.io).
+  pip install flask requests gunicorn
+  gunicorn app:app
+"""
+import html
+import re
+
+import requests
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+
+DFV_URL = "https://nio-gc-tickets-production.up.railway.app/consultas/dfv/"
+WHATSAPP = "5521967008881"
+
+
+def consultar_dfv(cep: str) -> dict:
+    """Consulta o DFV e devolve os campos estruturados do resultado."""
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
+    r = s.get(DFV_URL, timeout=30)
+    m = re.search(r'csrfmiddlewaretoken" value="([^"]+)"', r.text)
+    if not m:
+        return {"ok": False, "erro": "Não foi possível abrir a consulta."}
+    r = s.post(
+        DFV_URL,
+        data={"csrfmiddlewaretoken": m.group(1), "cep": cep},
+        headers={"Referer": DFV_URL},
+        timeout=60,
+    )
+    texto = html.unescape(r.text)
+    m = re.search(r'data-copy-text="([^"]+)"', texto)
+    if not m:
+        return {"ok": True, "viavel": False, "detalhe": "Sem fachadas para este CEP."}
+    bruto = m.group(1).replace("*", "")
+
+    def campo(rotulo):
+        mm = re.search(rf"{rotulo}:\s*(.+)", bruto)
+        return mm.group(1).strip() if mm else ""
+
+    numeros = []
+    mm = re.search(r"Números Disponíveis.*?:\s*\n([\s\S]+)$", bruto)
+    if mm:
+        numeros = [n.strip() for n in re.split(r"[,\n]", mm.group(1)) if n.strip()]
+    return {
+        "ok": True,
+        "viavel": bool(numeros),
+        "endereco": campo("Endereço"),
+        "bairro_cidade": campo("Bairro"),
+        "classificacao": campo("Classificação"),
+        "faixa_aprovacao": campo("Faixa de Aprovação"),
+        "numeros": numeros,
+        "resumo": bruto,
+    }
+
+
+@app.route("/api/viabilidade")
+def api_viabilidade():
+    cep = re.sub(r"\D", "", request.args.get("cep", ""))
+    numero = request.args.get("numero", "").strip()
+    if len(cep) != 8:
+        return jsonify(ok=False, erro="CEP inválido."), 400
+    try:
+        resultado = consultar_dfv(f"{cep[:5]}-{cep[5:]}")
+    except requests.RequestException:
+        return jsonify(ok=False, erro="Consulta indisponível no momento."), 502
+    if resultado.get("viavel") and numero:
+        resultado["numero_na_lista"] = any(
+            n.split()[0].strip(",") == numero for n in resultado["numeros"]
+        )
+    return jsonify(resultado)
+
+
+@app.route("/")
+def index():
+    return PAGINA
+
+
+PAGINA = """<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NIO Fibra — Consulte a viabilidade</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#061a33;color:#fff;margin:0;padding:20px}
+.card{max-width:520px;margin:auto;background:#0b2a52;border-radius:16px;padding:24px}
+h1{margin-top:0} label{display:block;margin:14px 0 4px;font-weight:700}
+input,select{width:100%;padding:12px;border-radius:10px;border:0;font-size:1rem;box-sizing:border-box}
+button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-size:1.1rem;font-weight:800;background:#ff7a00;color:#fff;cursor:pointer}
+#resultado{margin-top:16px;padding:14px;border-radius:12px;display:none}
+.ok{background:#0a5c2e}.nao{background:#7a1f1f}
+.plano{background:#123a6e;border-radius:12px;padding:12px;margin:8px 0}
+</style></head><body><div class="card">
+<h1>NIO Fibra</h1>
+<div class="plano">600 mega — R$ 110/mês</div>
+<div class="plano">800 mega — R$ 140/mês + chip de 15 GB</div>
+<div class="plano">1 giga — R$ 170/mês + chip incluso</div>
+<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias.</p>
+
+<label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
+<label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123">
+<div id="endereco"></div>
+<button onclick="consultar()">Consultar viabilidade</button>
+<div id="resultado"></div>
+
+<div id="fechar" style="display:none">
+<label>Seu nome</label><input id="nome" placeholder="Nome completo">
+<label>Seu telefone / WhatsApp</label><input id="telefone" inputmode="tel" placeholder="(21) 99999-9999">
+<label>CPF</label><input id="cpf" inputmode="numeric" placeholder="000.000.000-00">
+<label>E-mail</label><input id="email" type="email" placeholder="voce@email.com">
+<label>Plano desejado</label>
+<select id="plano">
+<option>600 mega — R$ 110/mês</option>
+<option>800 mega — R$ 140/mês + chip de 15 GB</option>
+<option>1 giga — R$ 170/mês + chip incluso</option>
+</select>
+<button onclick="enviar()">Enviar e fechar pelo WhatsApp</button>
+</div>
+
+<div id="lead" style="display:none">
+<label>Seu telefone / WhatsApp</label><input id="telefoneLead" inputmode="tel" placeholder="(21) 99999-9999">
+<button onclick="enviarLead()">Me avisa quando chegar</button>
+</div>
+</div>
+<script>
+let dadosEndereco = {};
+const $ = id => document.getElementById(id);
+$('cep').addEventListener('input', async e => {
+  const cep = e.target.value.replace(/\\D/g,'');
+  if (cep.length !== 8) return;
+  try {
+    const r = await fetch('https://viacep.com.br/ws/' + cep + '/json/');
+    const d = await r.json();
+    if (!d.erro) {
+      dadosEndereco = d;
+      $('endereco').innerHTML = '<p><strong>' + d.logradouro + '</strong> — ' +
+        d.bairro + ', ' + d.localidade + '/' + d.uf + '</p>';
+    }
+  } catch (_) {}
+});
+async function consultar() {
+  const cep = $('cep').value.replace(/\\D/g,'');
+  const numero = $('numero').value.trim();
+  const box = $('resultado');
+  box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando…';
+  const r = await fetch('/api/viabilidade?cep=' + cep + '&numero=' + numero);
+  const d = await r.json();
+  const deuVia = d.ok && d.viavel && (d.numero_na_lista || !numero);
+  if (deuVia) {
+    box.className = 'ok';
+    box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
+      '<br>Número da fachada confirmado: <strong>' + numero + '</strong>' +
+      '<br>Preencha abaixo para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
+    $('fechar').style.display = 'block';
+    $('lead').style.display = 'none';
+  } else {
+    box.className = 'nao';
+    box.innerHTML = '<strong>Ainda não tem viabilidade neste endereço.</strong><br>' +
+      'Deixa seu telefone que a gente te avisa assim que chegar na sua rua.';
+    $('fechar').style.display = 'none';
+    $('lead').style.display = 'block';
+  }
+}
+function enviar() {
+  const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
+    'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
+    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
+    ' - ' + (dadosEndereco.bairro || '') + ', ' +
+    (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
+    '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
+    '. E-mail: ' + $('email').value + '. Plano desejado: ' + $('plano').value +
+    '. Pode fazer a consulta de aprovação para mim?';
+  window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
+}
+function enviarLead() {
+  const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade no meu endereço. ' +
+    'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
+    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
+    ' - ' + (dadosEndereco.bairro || '') + ', ' +
+    (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
+    '. CEP: ' + $('cep').value + '.';
+  window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
+}
+</script></body></html>"""
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000)
