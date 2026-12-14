@@ -14,6 +14,8 @@ Deploy: gunicorn app:app (Render, mesmo link).
 """
 import html
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import re
 import time
 import unicodedata
@@ -26,11 +28,14 @@ from flask import Flask, jsonify, request
 app = Flask(__name__)
 
 DFV_URL = "https://nio-gc-tickets-production.up.railway.app/consultas/dfv/"
+CDOE_URL = "https://nio-gc-tickets-production.up.railway.app/consultas/cdoe/"
 WHATSAPP = "5521967008881"
 STATS = Counter()
 EVENTOS = []
 LEADS = []
 GEO_CACHE = {}
+RUAS_CACHE = {}
+RUAS_LOCK = threading.Lock()
 
 
 def canal_de(fonte):
@@ -60,23 +65,31 @@ def consultar_dfv(cep: str) -> dict:
     r = s.post(DFV_URL, data={"csrfmiddlewaretoken": m.group(1), "cep": cep},
                headers={"Referer": DFV_URL}, timeout=60)
     texto = html.unescape(r.text)
-    m = re.search(r'data-copy-text="([^"]+)"', texto)
-    if not m:
+    bubbles = re.findall(r'<div class="wpp-bubble">([\s\S]*?)</div>', texto)
+    if not bubbles:
         return {"ok": True, "viavel": False, "detalhe": "Sem fachadas para este CEP.",
-                "numeros": [], "cdoes": [], "tipo_rota": "", "pode_proximidade": False,
-                "hp_livres": 0, "endereco": "", "bairro_cidade": ""}
-    bruto = m.group(1).replace("*", "")
+                "numeros": [], "cdoes": [], "todos_cdoes": [], "tipo_rota": "",
+                "pode_proximidade": False, "hp_livres": 0, "endereco": "", "bairro_cidade": ""}
+    bruto = "\n".join(
+        re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", b)).strip() for b in bubbles)
+    bruto = bruto.replace("*", "")
+    # ocupados vêm riscados no HTML; marca com ~~ antes de tirar as tags
+    bruto_marcado = "\n".join(
+        re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ",
+               re.sub(r'<span[^>]*line-through[^>]*>([\s\S]*?)</span>', r"~~\1~~", b))).strip()
+        for b in bubbles)
 
     def campo(rotulo):
-        mm = re.search(rf"{re.escape(rotulo)}:\s*(.+)", bruto)
+        mm = re.search(rf"{re.escape(rotulo)}:\s*(.+?)(?=\s*[\U0001F300-\U0001FAFF]|\s*CDO\(s\)|\s*Perfil da Rota|$)", bruto)
         return mm.group(1).strip() if mm else ""
 
     numeros = []
-    mm = re.search(r"Números Disponíveis.*?:\s*\n([\s\S]+)$", bruto)
+    mm = re.search(r"Números Disponíveis[^:]*:\s*([\s\S]+)$", bruto_marcado)
     if mm:
-        numeros = [n.strip() for n in re.split(r"[,\n]", mm.group(1)) if n.strip()]
+        numeros = [n.strip() for n in mm.group(1).split(",") if n.strip()]
     livres = [n for n in numeros if not n.startswith("~~")]
-    cdoes = re.findall(r"CDO[EI]-[A-Z0-9]+", campo("CDO(s)"))
+    todos_cdoes = list(dict.fromkeys(re.findall(r"CDO[EI]-[A-Z0-9]+", bruto)))
+    cdoes = todos_cdoes[:20]
     tem_cdoi = any(c.startswith("CDOI") for c in cdoes)
     tem_cdoe = any(c.startswith("CDOE") for c in cdoes)
     hp = re.search(r"Livres:\s*(\d+)", bruto)
@@ -88,7 +101,8 @@ def consultar_dfv(cep: str) -> dict:
         "classificacao": campo("Classificação"),
         "faixa_aprovacao": campo("Faixa de Aprovação"),
         "numeros": livres,
-        "cdoes": cdoes[:20],
+        "cdoes": cdoes,
+        "todos_cdoes": todos_cdoes,
         "tipo_rota": "CDOI" if tem_cdoi and not tem_cdoe else ("CDOE" if tem_cdoe and not tem_cdoi else ("MISTA" if cdoes else "")),
         "pode_proximidade": tem_cdoe and not tem_cdoi,
         "hp_livres": int(hp.group(1)) if hp else len(livres),
@@ -155,10 +169,170 @@ def haversine_m(a, b):
     return int(round(2 * R * math.asin(math.sqrt(h))))
 
 
+def _texto_pagina(t):
+    return re.sub(r"\s+", " ", html.unescape(
+        re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", " ", t))).strip()
+
+
+def _sessao_cdoe():
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
+    r = s.get(CDOE_URL, timeout=30)
+    m = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', r.text)
+    return s, (m.group(1) if m else "")
+
+
+def _ruas_do_codigo(sessao, token, codigo, uf, cidade_norm):
+    """Um código CDO -> ruas com fachada nessa cidade (sem inventar)."""
+    try:
+        r = sessao.post(CDOE_URL, data={"csrfmiddlewaretoken": token, "codigo": codigo,
+                                        "uf": uf, "cidade": cidade_norm},
+                        headers={"Referer": CDOE_URL}, timeout=25)
+    except requests.RequestException:
+        return []
+    t = html.unescape(r.text)
+    achadas = []
+    # passo de escolha de rua: botões rua_idx
+    for idx, nome, bairro, fach in re.findall(
+            r'name="rua_idx" value="(\d+)"[\s\S]*?<strong>([^<]+)</strong>\s*— CEP [\d-]+ — ([^(]+)\((\d+) fachada', t):
+        achadas.append({"rua": nome.strip(), "bairro": bairro.strip(),
+                        "fachadas": int(fach), "codigo": codigo, "rua_idx": idx})
+    if achadas:
+        return achadas
+    # resultado direto da rua
+    txt = _texto_pagina(t)
+    m = re.search(r"Endereço:\s*(.+?)\s*📮 CEP:\s*[\d-]+\s*🏙️ Bairro:\s*(.+?)\s*\|", txt)
+    if m:
+        fach = re.search(r"Total de fachadas:\s*(\d+)", txt)
+        achadas.append({"rua": m.group(1).strip(), "bairro": m.group(2).strip(),
+                        "fachadas": int(fach.group(1)) if fach else 0,
+                        "codigo": codigo, "rua_idx": ""})
+    return achadas
+
+
+def _varrer_ruas(cep, uf, cidade, codigos):
+    cidade_norm = norm(cidade)
+    with RUAS_LOCK:
+        idx = RUAS_CACHE[cep]
+    sessao, token = _sessao_cdoe()
+    # sessões separadas por thread, mesmo token/cookies
+    cookies = sessao.cookies.get_dict()
+
+    def trabalho(codigo):
+        s = requests.Session()
+        s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
+        s.cookies.update(cookies)
+        return _ruas_do_codigo(s, token, codigo, uf, cidade_norm)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for achadas in ex.map(trabalho, codigos):
+            with RUAS_LOCK:
+                idx["processados"] += 1
+                for a in achadas:
+                    chave = norm(a["rua"])
+                    rua = idx["ruas"].setdefault(chave, {
+                        "rua": a["rua"].title(), "bairro": a["bairro"].title(),
+                        "fachadas": 0, "rotas": []})
+                    rua["fachadas"] += a["fachadas"]
+                    if not any(r["codigo"] == a["codigo"] for r in rua["rotas"]):
+                        rua["rotas"].append({"codigo": a["codigo"], "rua_idx": a["rua_idx"]})
+    with RUAS_LOCK:
+        idx["completo"] = True
+        idx["atualizado"] = int(time.time())
+
+
+def indice_ruas(cep, uf, cidade):
+    """Índice progressivo das ruas com viabilidade (DFV/CDOE) do CEP único."""
+    agora = int(time.time())
+    with RUAS_LOCK:
+        idx = RUAS_CACHE.get(cep)
+        if idx and (not idx["completo"] or agora - idx["atualizado"] < 6 * 3600):
+            return idx
+    dfv = consultar_dfv(f"{cep[:5]}-{cep[5:]}")
+    codigos = dfv.get("todos_cdoes") or []
+    with RUAS_LOCK:
+        idx = {"cep": cep, "cidade": cidade, "uf": uf, "ruas": {},
+               "total_codigos": len(codigos), "processados": 0,
+               "completo": not codigos, "atualizado": agora,
+               "classificacao": dfv.get("classificacao", ""),
+               "faixa_aprovacao": dfv.get("faixa_aprovacao", ""),
+               "hp_livres": dfv.get("hp_livres", 0)}
+        RUAS_CACHE[cep] = idx
+    if codigos:
+        threading.Thread(target=_varrer_ruas, args=(cep, uf, cidade, codigos),
+                         daemon=True).start()
+    return idx
+
+
+def numeros_da_rua(idx, rua):
+    """Números livres da rua escolhida, consultando as rotas dela no CDOE."""
+    entrada = idx["ruas"].get(norm(rua))
+    if not entrada:
+        return [], []
+    sessao, token = _sessao_cdoe()
+    cookies = sessao.cookies.get_dict()
+    cidade_norm = norm(idx["cidade"])
+
+    def trabalho(rota):
+        s = requests.Session()
+        s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
+        s.cookies.update(cookies)
+        data = {"csrfmiddlewaretoken": token, "codigo": rota["codigo"],
+                "uf": idx["uf"], "cidade": cidade_norm}
+        if rota["rua_idx"]:
+            data["rua_idx"] = rota["rua_idx"]
+        try:
+            r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=25)
+        except requests.RequestException:
+            return []
+        t = html.unescape(r.text)
+        marcado = re.sub(r'<span[^>]*line-through[^>]*>([\s\S]*?)</span>', r"~~\1~~", t)
+        txt = _texto_pagina(marcado)
+        m = re.search(r"Números Disponíveis[^:]*:\s*(.+?)(?:Nova consulta|$)", txt)
+        if not m:
+            return []
+        return [n.strip() for n in m.group(1).split(",") if n.strip()]
+
+    rotas = entrada["rotas"][:60]
+    numeros = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for lista in ex.map(trabalho, rotas):
+            numeros.extend(lista)
+    livres = [n for n in dict.fromkeys(numeros) if not n.startswith("~~")]
+    return livres, [r["codigo"] for r in rotas]
+
+
 @app.after_request
 def cors(resp):
     resp.headers["Access-Control-Allow-Origin"] = "*"
     return resp
+
+
+@app.route("/api/ruas")
+def api_ruas():
+    cep = re.sub(r"\D", "", request.args.get("cep", ""))
+    if len(cep) != 8:
+        return jsonify(ok=False, erro="CEP inválido."), 400
+    base = viacep_cep(cep)
+    if base.get("logradouro"):
+        return jsonify(ok=True, cep_unico=False, ruas=[], completo=True)
+    cidade = base.get("localidade", "")
+    uf = base.get("uf", "")
+    if not cidade or not uf:
+        return jsonify(ok=True, cep_unico=True, ruas=[], completo=True,
+                       detalhe="Cidade não identificada pelo CEP.")
+    try:
+        idx = indice_ruas(cep, uf, cidade)
+    except requests.RequestException:
+        return jsonify(ok=False, erro="Consulta indisponível no momento."), 502
+    with RUAS_LOCK:
+        ruas = sorted(
+            ({"rua": r["rua"], "bairro": r["bairro"], "fachadas": r["fachadas"]}
+             for r in idx["ruas"].values()),
+            key=lambda r: r["rua"])
+        return jsonify(ok=True, cep_unico=True, cidade=cidade, uf=uf, ruas=ruas,
+                       completo=idx["completo"], processados=idx["processados"],
+                       total_codigos=idx["total_codigos"])
 
 
 @app.route("/api/viabilidade")
@@ -211,13 +385,43 @@ def api_viabilidade():
     resultado["rua"] = rua_final
     resultado["numero_na_lista"] = bool(numero) and any(
         n.split()[0].strip(",") == numero for n in resultado.get("numeros", []))
+    if cep_unico and rua_final and cidade and uf:
+        # CEP único: confirma pela rua no índice DFV/CDOE da cidade.
+        try:
+            idx = indice_ruas(cep, uf, cidade)
+            entrada = idx["ruas"].get(norm(rua_final))
+            resultado["ruas_completo"] = idx["completo"]
+            if entrada:
+                livres, codigos_rua = numeros_da_rua(idx, rua_final)
+                if livres:
+                    resultado["endereco"] = entrada["rua"].upper()
+                    resultado["bairro_cidade"] = f"{entrada['bairro']} | {cidade}/{uf}"
+                    resultado["numeros"] = livres
+                    resultado["cdoes"] = codigos_rua[:20]
+                    so_cdoe = all(c.startswith("CDOE") for c in codigos_rua)
+                    resultado["tipo_rota"] = "CDOE" if so_cdoe else "MISTA"
+                    resultado["pode_proximidade"] = so_cdoe
+                    resultado["numero_na_lista"] = bool(numero) and any(
+                        n.split()[0].strip(",") == numero for n in livres)
+                    resultado["viavel"] = bool(livres)
+                    cep_unico = False
+                    resultado["cep_unico"] = False
+            elif idx["completo"]:
+                resultado["motivo_bloqueio"] = (
+                    "Essa rua não consta com fachada no DFV dessa cidade. "
+                    "Escolha uma das ruas com viabilidade na lista ou confira o nome da rua.")
+        except requests.RequestException:
+            pass
     if cep_unico:
         # DFV de CEP genérico agrega a cidade: não confirma rua/número.
         resultado["numero_na_lista"] = False
         resultado["viavel"] = False
-        resultado["motivo_bloqueio"] = ("CEP único da cidade: DFV agrega a cidade e não confirma "
-                                       "rua/número. Informe o nome da rua para consultar pelo "
-                                       "CEP da rua; sem isso não abre venda.")
+        resultado.setdefault("motivo_bloqueio", "")
+        if not resultado["motivo_bloqueio"]:
+            resultado["motivo_bloqueio"] = (
+                "CEP único da cidade: escolha uma das ruas com viabilidade na lista "
+                "acima (buscando no DFV) ou informe o nome da rua. Sem confirmar "
+                "rua/número, não abre venda.")
     else:
         resultado.setdefault("motivo_bloqueio", "")
 
@@ -406,7 +610,13 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 <label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
 <label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
-<label>Nome da rua</label><input id="rua" placeholder="Ex.: Rua Pio X (obrigatório se o CEP for único da cidade)">
+<label>Nome da rua</label><input id="rua" list="ruasViaveis" placeholder="Ex.: Rua Pio X (obrigatório se o CEP for único da cidade)">
+<datalist id="ruasViaveis"></datalist>
+<div id="ruasBox" style="display:none">
+<label>Ruas com viabilidade nessa cidade (escolha a sua)</label>
+<select id="ruaSelect" onchange="escolherRua()"><option value="">Buscando ruas no DFV…</option></select>
+<div id="ruasStatus"></div>
+</div>
 <label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B">
 <label>Complemento / Casa / Bloco / Apartamento</label><input id="complemento" placeholder="Casa 2, apto, fundos">
 <div id="endereco"></div>
@@ -451,11 +661,36 @@ $('cep').addEventListener('input', async e => {
     if (!d.erro) {
       dadosEndereco = d;
       if (d.logradouro && !$('rua').value) $('rua').value = d.logradouro;
-      $('endereco').innerHTML = '<p><strong>' + esc(d.logradouro || 'CEP único da cidade — informe o nome da rua') + '</strong> — ' +
+      $('endereco').innerHTML = '<p><strong>' + esc(d.logradouro || 'CEP único da cidade — escolha sua rua na lista abaixo') + '</strong> — ' +
         esc(d.bairro) + ', ' + esc(d.localidade) + '/' + esc(d.uf) + '</p>';
+      if (!d.logradouro) carregarRuas(cep); else $('ruasBox').style.display = 'none';
     }
   } catch (_) {}
 });
+
+let ruasTimer = null;
+function escolherRua(){ if ($('ruaSelect').value) $('rua').value = $('ruaSelect').value; }
+async function carregarRuas(cep){
+  $('ruasBox').style.display = 'block';
+  clearTimeout(ruasTimer);
+  try {
+    const r = await fetch('/api/ruas?cep=' + cep);
+    const d = await r.json();
+    if (!d.ok || !d.cep_unico) { $('ruasBox').style.display = 'none'; return; }
+    const atual = $('ruaSelect').value;
+    $('ruaSelect').innerHTML = '<option value="">' +
+      (d.ruas.length ? 'Escolha sua rua (' + d.ruas.length + ' com viabilidade)' : 'Buscando ruas no DFV…') + '</option>' +
+      d.ruas.map(x => '<option value="' + esc(x.rua) + '">' + esc(x.rua) +
+        (x.bairro ? ' — ' + esc(x.bairro) : '') + '</option>').join('');
+    if (atual) $('ruaSelect').value = atual;
+    $('ruasViaveis').innerHTML = d.ruas.map(x => '<option value="' + esc(x.rua) + '">').join('');
+    $('ruasStatus').innerHTML = '<p>' + (d.completo
+      ? 'Lista completa do DFV: ' + d.ruas.length + ' ruas com viabilidade em ' + esc(d.cidade) + '/' + esc(d.uf) + '. Se a sua não está na lista, ela não consta com fachada.'
+      : 'Buscando ruas com viabilidade no DFV… ' + d.ruas.length + ' encontradas (' +
+        d.processados + '/' + d.total_codigos + ' rotas). Pode escolher assim que a sua aparecer.') + '</p>';
+    if (!d.completo) ruasTimer = setTimeout(() => carregarRuas(cep), 4000);
+  } catch (_) { ruasTimer = setTimeout(() => carregarRuas(cep), 6000); }
+}
 function ruaAtual(){ return $('rua').value.trim() || dadosEndereco.logradouro || ''; }
 function mostrarMapa(d){
   let h = '';
@@ -504,7 +739,7 @@ async function consultar() {
     if (MODO_VENDEDOR && d.motivo_bloqueio) extra += '<br>' + esc(d.motivo_bloqueio);
     if (MODO_VENDEDOR && cdoesRota.length) extra += '<br>CDO(s): ' + esc(cdoesRota.join(', '));
     box.innerHTML = (d.cep_unico
-      ? '<strong>CEP único: falta confirmar a rua.</strong><br>Informe o nome da rua acima e consulte de novo — a viabilidade é pelo nome da rua no DFV. Sem confirmar rua/número, não abre venda.'
+      ? '<strong>CEP único: escolha sua rua na lista de ruas com viabilidade acima</strong> e consulte de novo com o número. Sem confirmar rua/número no DFV, não abre venda.'
       : '<strong>Sem viabilidade confirmada no seu número.</strong><br>Confira sua casa no mapa/foto da fachada abaixo, confirme rua/número/quadra/lote/complemento e deixe seu telefone que a gente confere e te avisa.')
       + extra;
     $('fechar').style.display = 'none'; $('lead').style.display = 'block';
