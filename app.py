@@ -101,7 +101,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <div class="plano">600 mega — R$ 110/mês</div>
 <div class="plano">800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</div>
 <div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
-<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!</p>
+<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: metade do preço — 600 mega R$ 55, 800 mega R$ 70, 1 giga R$ 85!</strong></p>
 
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
 <label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123">
