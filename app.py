@@ -152,7 +152,7 @@ def index():
 
 @app.route("/vendedor")
 def vendedor():
-    return PAGINA.replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora!</p>")
+    return PAGINA.replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! Se número não der via mas rua tiver, use fachada/CDOE mais próxima como referência e confirme quadra/lote/complemento.</p>")
 
 
 PAGINA = """<!DOCTYPE html>
