@@ -11,6 +11,8 @@ Deploy: qualquer host Python (Railway, Render, Fly.io).
 """
 import html
 import re
+import time
+from collections import Counter
 
 import requests
 from flask import Flask, jsonify, request
@@ -19,6 +21,13 @@ app = Flask(__name__)
 
 DFV_URL = "https://nio-gc-tickets-production.up.railway.app/consultas/dfv/"
 WHATSAPP = "5521967008881"
+STATS = Counter()
+EVENTOS = []
+
+def registrar(tipo, detalhe=""):
+    STATS[tipo] += 1
+    EVENTOS.append({"t": int(time.time()), "tipo": tipo, "detalhe": detalhe})
+    del EVENTOS[:-500]
 
 
 def consultar_dfv(cep: str) -> dict:
@@ -81,7 +90,31 @@ def api_viabilidade():
         resultado["numero_na_lista"] = any(
             n.split()[0].strip(",") == numero for n in resultado["numeros"]
         )
+    deu = bool(resultado.get("viavel") and (resultado.get("numero_na_lista") or not numero))
+    registrar("consulta_verde" if deu else "consulta_vermelha", cep[:5] + " " + str(resultado.get("bairro_cidade", ""))[:60])
     return jsonify(resultado)
+
+
+@app.route("/api/evento")
+def api_evento():
+    tipo = request.args.get("tipo", "")[:40]
+    if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta"):
+        registrar(tipo, request.args.get("detalhe", "")[:80])
+    return jsonify(ok=True)
+
+
+@app.route("/api/stats")
+def api_stats():
+    consultas = STATS["consulta_verde"] + STATS["consulta_vermelha"]
+    contatos = STATS["clique_whatsapp"] + STATS["clique_lead"]
+    return jsonify(
+        visitas=STATS["visita"], consultas=consultas,
+        verdes=STATS["consulta_verde"], vermelhas=STATS["consulta_vermelha"],
+        contatos_whatsapp=contatos,
+        taxa_consulta_pct=round(100 * consultas / STATS["visita"], 1) if STATS["visita"] else 0,
+        taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
+        ultimos=EVENTOS[-30:],
+    )
 
 
 @app.route("/")
@@ -139,6 +172,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </div>
 <script>
 let dadosEndereco = {};
+fetch('/api/evento?tipo=visita');
 const $ = id => document.getElementById(id);
 $('cep').addEventListener('input', async e => {
   const cep = e.target.value.replace(/\\D/g,'');
@@ -177,6 +211,7 @@ async function consultar() {
   }
 }
 function enviar() {
+  fetch('/api/evento?tipo=clique_whatsapp');
   const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
     'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
     '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
@@ -188,6 +223,7 @@ function enviar() {
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 function enviarLead() {
+  fetch('/api/evento?tipo=clique_lead');
   const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
     '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
