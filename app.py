@@ -59,14 +59,18 @@ def consultar_dfv(cep: str) -> dict:
     mm = re.search(r"Números Disponíveis.*?:\s*\n([\s\S]+)$", bruto)
     if mm:
         numeros = [n.strip() for n in re.split(r"[,\n]", mm.group(1)) if n.strip()]
+    # ~~numero~~ no DFV = fachada ocupada; nao indicar pro vendedor.
+    livres = [n for n in numeros if not n.startswith("~~")]
+    cdoes = re.findall(r"CDOE?-\d+", campo("CDO(s)"))
     return {
         "ok": True,
-        "viavel": bool(numeros),
+        "viavel": bool(livres),
         "endereco": campo("Endereço"),
         "bairro_cidade": campo("Bairro"),
         "classificacao": campo("Classificação"),
         "faixa_aprovacao": campo("Faixa de Aprovação"),
-        "numeros": numeros,
+        "numeros": livres,
+        "cdoes": cdoes,
         "resumo": bruto,
     }
 
@@ -91,6 +95,22 @@ def api_viabilidade():
         resultado["numero_na_lista"] = any(
             n.split()[0].strip(",") == numero for n in resultado["numeros"]
         )
+        # Fachada indicada = livre mais proxima do numero do cliente
+        # (distancia do numero; mesma paridade so desempata), nao a primeira da lista.
+        try:
+            alvo = int(numero)
+            def dist(n):
+                m = re.match(r"(\d+)", n)
+                if not m:
+                    return (9, 10**9)
+                v = int(m.group(1))
+                return (abs(v - alvo), 0 if v % 2 == alvo % 2 else 1)
+            ordenadas = sorted(resultado["numeros"], key=dist)
+            resultado["fachadas_proximas"] = ordenadas[:10]
+            resultado["fachada_indicada"] = ordenadas[0] if ordenadas else ""
+        except ValueError:
+            resultado["fachadas_proximas"] = resultado["numeros"][:10]
+            resultado["fachada_indicada"] = (resultado["numeros"] or [""])[0]
     deu = bool(resultado.get("viavel") and (resultado.get("numero_na_lista") or not numero))
     # Só conta consulta de cliente de verdade (vinda da página). Teste interno
     # direto na API (sem origem=site) não polui o painel/relatório.
@@ -152,7 +172,7 @@ def index():
 
 @app.route("/vendedor")
 def vendedor():
-    return PAGINA.replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! Se número não der via mas rua tiver, use fachada/CDOE mais próxima como referência e confirme quadra/lote/complemento.</p>")
+    return PAGINA.replace("const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! Se número não der via mas rua tiver, use fachada/CDOE mais próxima como referência e confirme quadra/lote/complemento.</p>")
 
 
 PAGINA = """<!DOCTYPE html>
@@ -208,6 +228,8 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </div>
 <script>
 let dadosEndereco = {};
+const MODO_VENDEDOR = false;
+let fachadaIndicada = ''; let cdoesRota = [];
 const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || '';
 fetch('/api/evento?tipo=visita&detalhe=' + encodeURIComponent(FONTE));
 const $ = id => document.getElementById(id);
@@ -239,9 +261,23 @@ async function consultar() {
       '<br>Preencha abaixo para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
     $('fechar').style.display = 'block';
     $('lead').style.display = 'none';
+  } else if (MODO_VENDEDOR && d.ok && d.viavel && d.fachada_indicada) {
+    // So vendedor: numero fora da fachada, mas rua tem via.
+    fachadaIndicada = d.fachada_indicada; cdoesRota = d.cdoes || [];
+    box.className = 'ok';
+    box.innerHTML = '<strong>Número fora da fachada, mas a rua tem viabilidade.</strong><br>' +
+      'Fachada indicada pra jogar no sistema: <strong>' + d.fachada_indicada + '</strong><br>' +
+      'Fachadas livres mais próximas: ' + (d.fachadas_proximas || []).join(', ') + '<br>' +
+      (cdoesRota.length ? 'CDO(s) da rota: ' + cdoesRota.join(', ') + '<br>' : '') +
+      '<a target=_blank style="color:#fff" href=https://www.google.com/maps/search/' + encodeURIComponent((dadosEndereco.logradouro||'') + ' ' + $('numero').value + ' ' + (dadosEndereco.localidade||'')) + '>Ver no mapa</a><br>' +
+      'Confirme quadra/lote/complemento do cliente e preencha a ficha abaixo. Não prometa instalação antes da auditoria confirmar o diâmetro.';
+    $('nome').value = $('nomeTopo').value; $('telefone').value = $('telefoneTopo').value;
+    $('fechar').style.display = 'block';
+    $('lead').style.display = 'none';
   } else {
+    fachadaIndicada = ''; cdoesRota = [];
     box.className = 'nao';
-    box.innerHTML = '<strong>Rua com viabilidade, número fora da fachada.</strong><br>Fachada indicada pro vendedor: <strong>'+((d.numeros||[])[0]||'')+'</strong><br>Fachadas liberadas até 100-150m (limite técnico instalação): '+(d.numeros||[]).slice(0,10).join(', ')+'<br><a target=_blank href=https://www.google.com/maps/search/'+encodeURIComponent((dadosEndereco.logradouro||'')+' '+$('numero').value+' '+(dadosEndereco.localidade||''))+'>Ver no mapa</a><br>Confirme quadra/lote/complemento e deixe telefone.' +
+    box.innerHTML = '<strong>Ainda não tem viabilidade confirmada neste endereço.</strong><br>' +
       'Deixa seu telefone que a gente te avisa assim que chegar na sua rua.';
     $('fechar').style.display = 'none';
     $('lead').style.display = 'block';
@@ -257,7 +293,7 @@ function enviar() {
     (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
     '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
     '. E-mail: ' + $('email').value + '. Plano desejado: ' + $('plano').value +
-    '. Pode fazer a consulta de aprovação para mim?';
+    '. Pode fazer a consulta de aprovação para mim?' + (fachadaIndicada ? ' Fachada indicada (numero do cliente fora da lista): ' + fachadaIndicada + '. CDO(s) da rota: ' + cdoesRota.join(', ') + '.' : '');
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 function enviarLead() {
