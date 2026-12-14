@@ -25,9 +25,15 @@ STATS = Counter()
 EVENTOS = []
 LEADS = []
 
-def registrar(tipo, detalhe=""):
-    STATS[tipo] += 1
-    EVENTOS.append({"t": int(time.time()), "tipo": tipo, "detalhe": detalhe})
+def canal_de(fonte):
+    # Link do vendedor (/vendedor ou ?fonte=vendedor) nunca mistura com o
+    # painel/alerta do Diego: canal separado, painel separado.
+    return "vendedor" if str(fonte or "").strip().lower().startswith("vendedor") else "cliente"
+
+
+def registrar(tipo, detalhe="", canal="cliente"):
+    STATS[(canal, tipo)] += 1
+    EVENTOS.append({"t": int(time.time()), "tipo": tipo, "detalhe": detalhe, "canal": canal})
     del EVENTOS[:-500]
 
 
@@ -59,29 +65,14 @@ def consultar_dfv(cep: str) -> dict:
     mm = re.search(r"Números Disponíveis.*?:\s*\n([\s\S]+)$", bruto)
     if mm:
         numeros = [n.strip() for n in re.split(r"[,\n]", mm.group(1)) if n.strip()]
-    # ~~numero~~ no DFV = fachada ocupada; nao indicar pro vendedor.
-    livres = [n for n in numeros if not n.startswith("~~")]
-    # CDOI (condominio) e CDOE (rua) sao rotas diferentes: capturar as duas.
-    cdoes = re.findall(r"CDO[EI]?-\d+", campo("CDO(s)"))
-    tem_cdoi = any(c.startswith("CDOI") for c in cdoes)
-    tem_cdoe = any(c.startswith("CDOE") for c in cdoes)
-    # Regra Diego 14/12: CDOE pode proximidade ate 150; CDOI so atende o
-    # proprio condominio, proximidade nao abre venda. Rota mista ou sem
-    # identificacao nao indica fachada vizinha (conferir antes de prometer).
-    tipo_rota = "CDOI" if tem_cdoi else ("CDOE" if tem_cdoe else "CDO")
-    pode_proximidade = tem_cdoe and not tem_cdoi
     return {
         "ok": True,
-        "viavel": bool(livres),
+        "viavel": bool(numeros),
         "endereco": campo("Endereço"),
         "bairro_cidade": campo("Bairro"),
         "classificacao": campo("Classificação"),
         "faixa_aprovacao": campo("Faixa de Aprovação"),
-        "numeros": livres,
-        "cdoes": cdoes,
-        "tipo_rota": tipo_rota,
-        "pode_proximidade": pode_proximidade,
-        "hp_livres": len(livres),
+        "numeros": numeros,
         "resumo": bruto,
     }
 
@@ -106,45 +97,6 @@ def api_viabilidade():
         resultado["numero_na_lista"] = any(
             n.split()[0].strip(",") == numero for n in resultado["numeros"]
         )
-        # Fachada indicada = livre mais proxima do numero do cliente
-        # (distancia do numero; mesma paridade so desempata), nao a primeira da lista.
-        try:
-            alvo = int(numero)
-            def dist(n):
-                m = re.match(r"(\d+)", n)
-                if not m:
-                    return (9, 10**9)
-                v = int(m.group(1))
-                return (abs(v - alvo), 0 if v % 2 == alvo % 2 else 1)
-            ordenadas = sorted(resultado["numeros"], key=dist)
-            if resultado.get("numero_na_lista"):
-                # Numero exato do cliente na fachada (vale CDOI e CDOE),
-                # com HP livre: abre venda.
-                resultado["fachada_indicada"] = numero
-                resultado["fachadas_proximas"] = ordenadas[:10]
-                resultado["motivo_bloqueio"] = ""
-            elif not resultado.get("pode_proximidade"):
-                # CDOI/condominio ou rota nao identificada: fachada do
-                # vizinho nao instala aqui. Nao indicar, nao jogar venda.
-                resultado["fachada_indicada"] = ""
-                resultado["fachadas_proximas"] = []
-                resultado["motivo_bloqueio"] = (
-                    "CDOI/condominio: so abre se atender o proprio condominio"
-                    if resultado.get("tipo_rota") == "CDOI"
-                    else "rota nao identificada como CDOE: conferir antes de indicar"
-                )
-            elif ordenadas and dist(ordenadas[0])[0] <= 150:
-                resultado["fachada_indicada"] = ordenadas[0]
-                resultado["fachadas_proximas"] = ordenadas[:10]
-                resultado["motivo_bloqueio"] = ""
-            else:
-                resultado["fachada_indicada"] = ""
-                resultado["fachadas_proximas"] = []
-                resultado["motivo_bloqueio"] = "fachada livre acima de 150: nao jogar venda"
-        except ValueError:
-            resultado["fachada_indicada"] = ""
-            resultado["fachadas_proximas"] = []
-            resultado["motivo_bloqueio"] = "numero nao numerico: conferir quadra/lote/complemento"
     deu = bool(resultado.get("viavel") and (resultado.get("numero_na_lista") or not numero))
     # Só conta consulta de cliente de verdade (vinda da página). Teste interno
     # direto na API (sem origem=site) não polui o painel/relatório.
@@ -154,15 +106,18 @@ def api_viabilidade():
             local = (request.args.get("bairro", "")[:40] + " " + request.args.get("cidade", "")[:40]).strip()
         fonte = request.args.get("fonte", "")[:20]
         registrar("consulta_verde" if deu else "consulta_vermelha",
-                  (cep[:5] + " " + local + (" [" + fonte + "]" if fonte else ""))[:100])
+                  (cep[:5] + " " + local + (" [" + fonte + "]" if fonte else ""))[:100],
+                  canal_de(fonte))
     return jsonify(resultado)
 
 
 @app.route("/api/evento")
 def api_evento():
     tipo = request.args.get("tipo", "")[:40]
+    fonte = (request.args.get("fonte", "") or request.args.get("detalhe", ""))[:20]
+    canal = canal_de(fonte)
     if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta"):
-        registrar(tipo, request.args.get("detalhe", "")[:80])
+        registrar(tipo, request.args.get("detalhe", "")[:80], canal)
     if tipo in ("clique_whatsapp", "clique_lead"):
         novo = {"t": int(time.time()), "tipo": tipo,
             "nome": request.args.get("nome", "")[:80],
@@ -170,12 +125,13 @@ def api_evento():
             "plano": request.args.get("plano", "")[:80],
             "cep": request.args.get("cep", "")[:12],
             "cidade": request.args.get("cidade", "")[:80],
-            "fonte": request.args.get("fonte", "")[:20]}
+            "fonte": fonte, "canal": canal}
         # Mesmo telefone+CEP em 1h = mesmo lead, nao duplica no mapa.
         tel = re.sub(r"\D", "", novo["telefone"])
         duplicado = tel and any(
             re.sub(r"\D", "", l.get("telefone", "")) == tel
-            and l.get("cep") == novo["cep"] and novo["t"] - l["t"] < 3600
+            and l.get("cep") == novo["cep"] and l.get("canal", "cliente") == canal
+            and novo["t"] - l["t"] < 3600
             for l in LEADS)
         if not duplicado:
             LEADS.append(novo)
@@ -185,18 +141,30 @@ def api_evento():
 
 @app.route("/api/stats")
 def api_stats():
-    consultas = STATS["consulta_verde"] + STATS["consulta_vermelha"]
-    contatos = STATS["clique_whatsapp"]
-    verde_sem_clique = sum(1 for l in LEADS if str(l.get("plano", "")).startswith("VERDE"))
-    vermelho_lead = sum(1 for l in LEADS if str(l.get("plano", "")).startswith("VERMELHO"))
+    # Painéis separados: padrão = só cliente do Diego (alerta dele).
+    # Vendedor: /api/stats?canal=vendedor | tudo: ?canal=todos
+    canal = request.args.get("canal", "cliente").strip().lower()
+    if canal not in ("cliente", "vendedor", "todos"):
+        canal = "cliente"
+    canais = ("cliente", "vendedor") if canal == "todos" else (canal,)
+    def conta(tipo):
+        return sum(STATS[(c, tipo)] for c in canais)
+    leads = [l for l in LEADS if l.get("canal", "cliente") in canais]
+    eventos = [e for e in EVENTOS if e.get("canal", "cliente") in canais]
+    consultas = conta("consulta_verde") + conta("consulta_vermelha")
+    contatos = conta("clique_whatsapp")
+    verde_sem_clique = sum(1 for l in leads if str(l.get("plano", "")).startswith("VERDE"))
+    vermelho_lead = sum(1 for l in leads if str(l.get("plano", "")).startswith("VERMELHO"))
+    visitas = conta("visita")
     return jsonify(
-        visitas=STATS["visita"], consultas=consultas,
-        verdes=STATS["consulta_verde"], vermelhas=STATS["consulta_vermelha"],
-        contatos_whatsapp=contatos, leads_total=len(LEADS),
+        canal=canal,
+        visitas=visitas, consultas=consultas,
+        verdes=conta("consulta_verde"), vermelhas=conta("consulta_vermelha"),
+        contatos_whatsapp=contatos, leads_total=len(leads),
         verde_sem_clique=verde_sem_clique, vermelho_lead=vermelho_lead,
-        taxa_consulta_pct=round(100 * consultas / STATS["visita"], 1) if STATS["visita"] else 0,
+        taxa_consulta_pct=round(100 * consultas / visitas, 1) if visitas else 0,
         taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
-        ultimos=EVENTOS[-30:], leads=list(reversed(LEADS[-50:])),
+        ultimos=eventos[-30:], leads=list(reversed(leads[-50:])),
     )
 
 
@@ -206,7 +174,7 @@ def index():
 
 @app.route("/vendedor")
 def vendedor():
-    return PAGINA.replace("const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! CDOE: fachada livre até 150 pode indicar. CDOI/condomínio: só abre se atender o próprio condomínio, vizinho não instala. Confirme quadra/lote/complemento.</p>")
+    return PAGINA.replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! Se número não der via mas rua tiver, use fachada/CDOE mais próxima como referência e confirme quadra/lote/complemento.</p>")
 
 
 PAGINA = """<!DOCTYPE html>
@@ -233,7 +201,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
 <label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
-<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B"><label>Complemento / Casa / Bloco / Apartamento</label><input id="complemento" placeholder="Casa 2, apto, fundos">
+<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B"><label>Complemento / Casa</label><input id="complemento" placeholder="Casa 2, apto, fundos">
 <div id="endereco"></div>
 <button onclick="consultar()">Consultar viabilidade</button>
 <div id="resultado"></div>
@@ -262,10 +230,8 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </div>
 <script>
 let dadosEndereco = {};
-const MODO_VENDEDOR = false;
-let fachadaIndicada = ''; let cdoesRota = [];
-const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || '';
-fetch('/api/evento?tipo=visita&detalhe=' + encodeURIComponent(FONTE));
+const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || (location.pathname.startsWith('/vendedor') ? 'vendedor' : '');
+fetch('/api/evento?tipo=visita&fonte=' + encodeURIComponent(FONTE) + '&detalhe=' + encodeURIComponent(FONTE));
 const $ = id => document.getElementById(id);
 $('cep').addEventListener('input', async e => {
   const cep = e.target.value.replace(/\\D/g,'');
@@ -291,27 +257,13 @@ async function consultar() {
   if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));} 
     box.className = 'ok';
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
-      '<br>Número confirmado na via: <strong>' + numero + '</strong>' + ($('complemento').value ? '<br>Complemento confirmado na via: <strong>' + $('complemento').value + '</strong>' : '') +
+      '<br>Número da fachada confirmado: <strong>' + numero + '</strong>' +
       '<br>Preencha abaixo para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
     $('fechar').style.display = 'block';
     $('lead').style.display = 'none';
-  } else if (MODO_VENDEDOR && d.ok && d.viavel && d.fachada_indicada) {
-    // So vendedor: numero fora da fachada, mas rua tem via.
-    fachadaIndicada = d.fachada_indicada; cdoesRota = d.cdoes || [];
-    box.className = 'ok';
-    box.innerHTML = '<strong>Número fora da fachada, mas a rua tem viabilidade.</strong><br>' +
-      'Fachada indicada pra jogar no sistema: <strong>' + d.fachada_indicada + '</strong><br>' +
-      'Fachadas livres mais próximas: ' + (d.fachadas_proximas || []).join(', ') + '<br>' +
-      (cdoesRota.length ? 'CDO(s) da rota: ' + cdoesRota.join(', ') + '<br>' : '') +
-      '<a target=_blank style="color:#fff" href=https://www.google.com/maps/search/' + encodeURIComponent((dadosEndereco.logradouro||'') + ' ' + $('numero').value + ' ' + (dadosEndereco.localidade||'')) + '>Ver no mapa</a><br>' +
-      'Confirme quadra/lote/complemento do cliente e preencha a ficha abaixo. Não prometa instalação antes da auditoria confirmar o diâmetro.';
-    $('nome').value = $('nomeTopo').value; $('telefone').value = $('telefoneTopo').value;
-    $('fechar').style.display = 'block';
-    $('lead').style.display = 'none';
   } else {
-    fachadaIndicada = ''; cdoesRota = [];
     box.className = 'nao';
-    box.innerHTML = '<strong>Ainda não tem viabilidade confirmada neste endereço.</strong><br>' +
+    box.innerHTML = '<strong>Rua com viabilidade, número fora da fachada.</strong><br>Fachada indicada pro vendedor: <strong>'+((d.numeros||[])[0]||'')+'</strong><br>Fachadas liberadas até 100-150m (limite técnico instalação): '+(d.numeros||[]).slice(0,10).join(', ')+'<br><a target=_blank href=https://www.google.com/maps/search/'+encodeURIComponent((dadosEndereco.logradouro||'')+' '+$('numero').value+' '+(dadosEndereco.localidade||''))+'>Ver no mapa</a><br>Confirme quadra/lote/complemento e deixe telefone.' +
       'Deixa seu telefone que a gente te avisa assim que chegar na sua rua.';
     $('fechar').style.display = 'none';
     $('lead').style.display = 'block';
@@ -327,11 +279,11 @@ function enviar() {
     (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
     '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
     '. E-mail: ' + $('email').value + '. Plano desejado: ' + $('plano').value +
-    '. Pode fazer a consulta de aprovação para mim?' + (fachadaIndicada ? ' Fachada indicada (numero do cliente fora da lista): ' + fachadaIndicada + '. CDO(s) da rota: ' + cdoesRota.join(', ') + '.' : '');
+    '. Pode fazer a consulta de aprovação para mim?';
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 function enviarLead() {
-  fetch('/api/evento?tipo=clique_lead&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')));
+  fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));
   const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
     '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value + ' ' + $('complemento').value +
