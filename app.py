@@ -119,6 +119,9 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <option>600 mega — R$ 110/mês</option>
 <option>800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</option>
 <option>1 giga — R$ 170/mês + chip GRÁTIS</option>
+<option>São Paulo: 800 mega — R$ 70/mês + chip GRÁTIS</option>
+<option>São Paulo: 1 giga — R$ 85/mês + chip GRÁTIS</option>
+<option>São Paulo: 1 giga com rede mesh — R$ 130/mês + chip GRÁTIS</option>
 </select>
 <button onclick="enviar()">Enviar e fechar pelo WhatsApp</button>
 </div>
