@@ -1,18 +1,24 @@
-"""NIO Fibra — página de viabilidade com consulta DFV integrada.
+"""NIO Fibra / Infinity — viabilidade DFV + mapa/geolocalizador.
 
-O cliente digita CEP + número, a página consulta o DFV no servidor
-(POST com sessão/CSRF, como o navegador faria), mostra se deu
-viabilidade ali mesmo e, em seguida, pede só CPF, e-mail e plano.
-O envio abre o WhatsApp do vendedor com tudo preenchido.
-
-Deploy: qualquer host Python (Railway, Render, Fly.io).
-  pip install flask requests gunicorn
-  gunicorn app:app
+Cliente e vendedor (links separados, painéis separados):
+- DFV real por CEP; nome da rua sempre (CEP único: busca CEP específico
+  da rua e consulta o DFV nele; se só houver CEP genérico da cidade, o
+  DFV agrega a cidade e NÃO confirma rua/número — não inventa via).
+- Google Maps + foto da fachada (Street View) quando disponível, no
+  verde e no vermelho.
+- Trava Diego: número exato livre abre; CDOI/condomínio só abre se
+  atender o próprio condomínio; CDOE só indica fachada vizinha com HP
+  livre e distância real confirmada até 150m. Sem confirmação, não
+  abre opção de jogar venda.
+Deploy: gunicorn app:app (Render, mesmo link).
 """
 import html
+import math
 import re
 import time
+import unicodedata
 from collections import Counter
+from urllib.parse import quote
 
 import requests
 from flask import Flask, jsonify, request
@@ -24,10 +30,10 @@ WHATSAPP = "5521967008881"
 STATS = Counter()
 EVENTOS = []
 LEADS = []
+GEO_CACHE = {}
+
 
 def canal_de(fonte):
-    # Link do vendedor (/vendedor ou ?fonte=vendedor) nunca mistura com o
-    # painel/alerta do Diego: canal separado, painel separado.
     return "vendedor" if str(fonte or "").strip().lower().startswith("vendedor") else "cliente"
 
 
@@ -37,44 +43,116 @@ def registrar(tipo, detalhe="", canal="cliente"):
     del EVENTOS[:-500]
 
 
+def norm(s):
+    s = unicodedata.normalize("NFKD", str(s or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c)).upper()
+    s = re.sub(r"\b(RUA|R|AVENIDA|AV|ESTRADA|EST|TRAVESSA|TV|ALAMEDA|AL|RODOVIA|ROD|PRACA|PCA)\b\.?", " ", s)
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9 ]", " ", s)).strip()
+
+
 def consultar_dfv(cep: str) -> dict:
-    """Consulta o DFV e devolve os campos estruturados do resultado."""
     s = requests.Session()
     s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
     r = s.get(DFV_URL, timeout=30)
     m = re.search(r'csrfmiddlewaretoken" value="([^"]+)"', r.text)
     if not m:
         return {"ok": False, "erro": "Não foi possível abrir a consulta."}
-    r = s.post(
-        DFV_URL,
-        data={"csrfmiddlewaretoken": m.group(1), "cep": cep},
-        headers={"Referer": DFV_URL},
-        timeout=60,
-    )
+    r = s.post(DFV_URL, data={"csrfmiddlewaretoken": m.group(1), "cep": cep},
+               headers={"Referer": DFV_URL}, timeout=60)
     texto = html.unescape(r.text)
     m = re.search(r'data-copy-text="([^"]+)"', texto)
     if not m:
-        return {"ok": True, "viavel": False, "detalhe": "Sem fachadas para este CEP."}
+        return {"ok": True, "viavel": False, "detalhe": "Sem fachadas para este CEP.",
+                "numeros": [], "cdoes": [], "tipo_rota": "", "pode_proximidade": False,
+                "hp_livres": 0, "endereco": "", "bairro_cidade": ""}
     bruto = m.group(1).replace("*", "")
 
     def campo(rotulo):
-        mm = re.search(rf"{rotulo}:\s*(.+)", bruto)
+        mm = re.search(rf"{re.escape(rotulo)}:\s*(.+)", bruto)
         return mm.group(1).strip() if mm else ""
 
     numeros = []
     mm = re.search(r"Números Disponíveis.*?:\s*\n([\s\S]+)$", bruto)
     if mm:
         numeros = [n.strip() for n in re.split(r"[,\n]", mm.group(1)) if n.strip()]
+    livres = [n for n in numeros if not n.startswith("~~")]
+    cdoes = re.findall(r"CDO[EI]-[A-Z0-9]+", campo("CDO(s)"))
+    tem_cdoi = any(c.startswith("CDOI") for c in cdoes)
+    tem_cdoe = any(c.startswith("CDOE") for c in cdoes)
+    hp = re.search(r"Livres:\s*(\d+)", bruto)
     return {
         "ok": True,
-        "viavel": bool(numeros),
+        "viavel": bool(livres),
         "endereco": campo("Endereço"),
         "bairro_cidade": campo("Bairro"),
         "classificacao": campo("Classificação"),
         "faixa_aprovacao": campo("Faixa de Aprovação"),
-        "numeros": numeros,
-        "resumo": bruto,
+        "numeros": livres,
+        "cdoes": cdoes[:20],
+        "tipo_rota": "CDOI" if tem_cdoi and not tem_cdoe else ("CDOE" if tem_cdoe and not tem_cdoi else ("MISTA" if cdoes else "")),
+        "pode_proximidade": tem_cdoe and not tem_cdoi,
+        "hp_livres": int(hp.group(1)) if hp else len(livres),
+        "resumo": bruto[:2000],
     }
+
+
+def viacep_cep(cep):
+    try:
+        r = requests.get(f"https://viacep.com.br/ws/{cep}/json/", timeout=10)
+        d = r.json()
+        return d if isinstance(d, dict) and not d.get("erro") else {}
+    except Exception:
+        return {}
+
+
+def viacep_rua(uf, cidade, rua):
+    """CEPs específicos da rua (CEP único -> achar o CEP da rua)."""
+    if not (uf and cidade and rua):
+        return []
+    try:
+        r = requests.get(
+            f"https://viacep.com.br/ws/{quote(uf)}/{quote(cidade)}/{quote(rua)}/json/",
+            timeout=15)
+        d = r.json()
+        if not isinstance(d, list):
+            return []
+        alvo = norm(rua)
+        return [x for x in d if x.get("logradouro") and alvo and alvo in norm(x["logradouro"])][:8]
+    except Exception:
+        return []
+
+
+def geocodificar(consulta, numero=""):
+    """Geolocalizador (OSM/Nominatim). preciso=True só se a base tem o
+    número da casa; centro da rua NÃO confirma distância de 150m."""
+    if not consulta:
+        return None
+    if consulta in GEO_CACHE:
+        return GEO_CACHE[consulta]
+    out = None
+    try:
+        r = requests.get("https://nominatim.openstreetmap.org/search",
+                         params={"format": "json", "limit": 1, "addressdetails": 1, "q": consulta},
+                         headers={"User-Agent": "InfinityNIO-viabilidade/1.0"}, timeout=10)
+        d = r.json()
+        if d:
+            hn = str((d[0].get("address") or {}).get("house_number", ""))
+            out = {"lat": float(d[0]["lat"]), "lon": float(d[0]["lon"]),
+                   "preciso": bool(numero and hn == str(numero)),
+                   "consulta": consulta}
+    except Exception:
+        out = None
+    GEO_CACHE[consulta] = out
+    return out
+
+
+def haversine_m(a, b):
+    R = 6371000
+    p1, p2 = math.radians(a["lat"]), math.radians(b["lat"])
+    dp = math.radians(b["lat"] - a["lat"])
+    dl = math.radians(b["lon"] - a["lon"])
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return int(round(2 * R * math.asin(math.sqrt(h))))
 
 
 @app.after_request
@@ -86,24 +164,146 @@ def cors(resp):
 @app.route("/api/viabilidade")
 def api_viabilidade():
     cep = re.sub(r"\D", "", request.args.get("cep", ""))
-    numero = request.args.get("numero", "").strip()
+    numero = re.sub(r"\D", "", request.args.get("numero", ""))
+    rua = request.args.get("rua", "").strip()[:80]
+    bairro = request.args.get("bairro", "").strip()[:60]
+    cidade_uf = request.args.get("cidade", "").strip()[:60]
     if len(cep) != 8:
         return jsonify(ok=False, erro="CEP inválido."), 400
+
+    base = viacep_cep(cep)
+    cidade = cidade_uf.split("/")[0].strip() or base.get("localidade", "")
+    uf = (cidade_uf.split("/")[1].strip() if "/" in cidade_uf else "") or base.get("uf", "")
+    rua_viacep = base.get("logradouro", "")
+    cep_unico = not rua_viacep
+    rua_final = rua or rua_viacep
+    bairro_final = bairro or base.get("bairro", "")
+
     try:
         resultado = consultar_dfv(f"{cep[:5]}-{cep[5:]}")
+        # Nome da rua: se a rua informada tem CEP específico diferente
+        # (caso clássico do CEP único), a viabilidade é pelo DFV desse
+        # CEP da rua, não pelo agregado da cidade.
+        cep_consultado = cep
+        if rua_final and (cep_unico or norm(rua_final) not in norm(resultado.get("endereco", ""))):
+            achados = viacep_rua(uf, cidade, rua_final)
+            melhor = None
+            for item in achados:
+                c2 = re.sub(r"\D", "", item.get("cep", ""))
+                if len(c2) != 8 or c2 == cep:
+                    continue
+                r2 = consultar_dfv(f"{c2[:5]}-{c2[5:]}")
+                if norm(rua_final) not in norm(r2.get("endereco", "")):
+                    continue
+                if numero and any(n.split()[0].strip(",") == numero for n in r2.get("numeros", [])):
+                    melhor, cep_consultado = r2, c2
+                    break
+                if melhor is None and r2.get("numeros"):
+                    melhor, cep_consultado = r2, c2
+            if melhor is not None:
+                resultado = melhor
+                cep_unico = False
     except requests.RequestException:
         return jsonify(ok=False, erro="Consulta indisponível no momento."), 502
-    if resultado.get("viavel") and numero:
-        resultado["numero_na_lista"] = any(
-            n.split()[0].strip(",") == numero for n in resultado["numeros"]
-        )
-    deu = bool(resultado.get("viavel") and numero and resultado.get("numero_na_lista"))
-    # Só conta consulta de cliente de verdade (vinda da página). Teste interno
-    # direto na API (sem origem=site) não polui o painel/relatório.
+
+    resultado["cep_consultado"] = cep_consultado
+    resultado["cep_unico"] = cep_unico
+    resultado["rua"] = rua_final
+    resultado["numero_na_lista"] = bool(numero) and any(
+        n.split()[0].strip(",") == numero for n in resultado.get("numeros", []))
+    if cep_unico:
+        # DFV de CEP genérico agrega a cidade: não confirma rua/número.
+        resultado["numero_na_lista"] = False
+        resultado["viavel"] = False
+        resultado["motivo_bloqueio"] = ("CEP único da cidade: DFV agrega a cidade e não confirma "
+                                       "rua/número. Informe o nome da rua para consultar pelo "
+                                       "CEP da rua; sem isso não abre venda.")
+    else:
+        resultado.setdefault("motivo_bloqueio", "")
+
+    # Mapa / foto da fachada (Street View quando disponível)
+    endereco_busca = ", ".join(x for x in [
+        f"{rua_final} {numero}".strip(), bairro_final,
+        f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
+    geo = geocodificar(endereco_busca, numero)
+    resultado["geo"] = geo
+    resultado["endereco_busca"] = endereco_busca
+    q = quote(endereco_busca)
+    resultado["mapa_embed"] = f"https://maps.google.com/maps?q={q}&z=18&output=embed"
+    resultado["mapa_url"] = f"https://www.google.com/maps/search/?api=1&query={q}"
+    if geo:
+        resultado["streetview_embed"] = (
+            f"https://maps.google.com/maps?q=&layer=c&cbll={geo['lat']},{geo['lon']}"
+            "&cbp=11,0,0,0,0&output=svembed")
+        resultado["streetview_url"] = (
+            f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={geo['lat']},{geo['lon']}")
+    else:
+        resultado["streetview_embed"] = ""
+        resultado["streetview_url"] = resultado["mapa_url"]
+
+    # Fachada indicada: trava CDOI + 150m com distância confirmada
+    resultado["fachada_indicada"] = ""
+    resultado["fachada_candidata"] = ""
+    resultado["fachadas_proximas"] = []
+    resultado["distancia_m"] = None
+    resultado["distancia_confirmada"] = False
+    if resultado["numero_na_lista"]:
+        resultado["fachada_indicada"] = numero
+        resultado["distancia_m"] = 0
+        resultado["distancia_confirmada"] = True
+        resultado["motivo_bloqueio"] = ""
+    elif not cep_unico and resultado.get("numeros") and numero:
+        if not resultado.get("pode_proximidade"):
+            resultado["motivo_bloqueio"] = (
+                "CDOI/condomínio: só abre se atender o próprio condomínio; "
+                "condomínio do lado não instala aqui."
+                if resultado.get("tipo_rota") in ("CDOI", "MISTA")
+                else "Rota não identificada como CDOE: conferir antes de indicar fachada vizinha.")
+        else:
+            alvo = int(numero)
+
+            def dist_num(n):
+                m = re.match(r"(\d+)", n)
+                if not m:
+                    return (10 ** 9, 9)
+                v = int(m.group(1))
+                return (abs(v - alvo), 0 if v % 2 == alvo % 2 else 1)
+
+            ordenadas = sorted(resultado["numeros"], key=dist_num)
+            proximas = [n for n in ordenadas if dist_num(n)[0] <= 150][:10]
+            resultado["fachadas_proximas"] = proximas
+            if not proximas:
+                resultado["motivo_bloqueio"] = "Fachada livre acima de 150: não jogar venda."
+            else:
+                resultado["fachada_candidata"] = proximas[0]
+                # Só indica com distância real confirmada pelo geolocalizador
+                for cand in proximas[:3]:
+                    num_c = re.match(r"(\d+)", cand).group(1)
+                    busca_c = ", ".join(x for x in [
+                        f"{rua_final} {num_c}".strip(), bairro_final,
+                        f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
+                    geo_c = geocodificar(busca_c, num_c)
+                    if geo and geo_c and geo["preciso"] and geo_c["preciso"]:
+                        d_m = haversine_m(geo, geo_c)
+                        resultado["distancia_m"] = d_m
+                        resultado["distancia_confirmada"] = True
+                        if d_m <= 150:
+                            resultado["fachada_indicada"] = cand
+                            resultado["motivo_bloqueio"] = ""
+                        else:
+                            resultado["motivo_bloqueio"] = f"Distância confirmada de {d_m}m, acima de 150m: não jogar venda."
+                        break
+                if not resultado["fachada_indicada"] and not resultado["distancia_confirmada"]:
+                    resultado["motivo_bloqueio"] = (
+                        "Fachada candidata até 150 pelo número, mas distância real não "
+                        "confirmada pelo geolocalizador: confira no mapa/foto da fachada "
+                        "antes de jogar. Sem confirmação, não abre automaticamente.")
+
+    deu = bool(resultado["numero_na_lista"])
     if request.args.get("origem") == "site":
         local = str(resultado.get("bairro_cidade", "") or "").strip()
         if not local:
-            local = (request.args.get("bairro", "")[:40] + " " + request.args.get("cidade", "")[:40]).strip()
+            local = (bairro_final + " " + cidade_uf).strip()
         fonte = request.args.get("fonte", "")[:20]
         registrar("consulta_verde" if deu else "consulta_vermelha",
                   (cep[:5] + " " + local + (" [" + fonte + "]" if fonte else ""))[:100],
@@ -120,19 +320,17 @@ def api_evento():
         registrar(tipo, request.args.get("detalhe", "")[:80], canal)
     if tipo in ("clique_whatsapp", "clique_lead"):
         novo = {"t": int(time.time()), "tipo": tipo,
-            "nome": request.args.get("nome", "")[:80],
-            "telefone": request.args.get("telefone", "")[:30],
-            "plano": request.args.get("plano", "")[:80],
-            "cep": request.args.get("cep", "")[:12],
-            "cidade": request.args.get("cidade", "")[:80],
-            "fonte": fonte, "canal": canal}
-        # Mesmo telefone+CEP em 1h = mesmo lead, nao duplica no mapa.
+                "nome": request.args.get("nome", "")[:80],
+                "telefone": request.args.get("telefone", "")[:30],
+                "plano": request.args.get("plano", "")[:80],
+                "cep": request.args.get("cep", "")[:12],
+                "cidade": request.args.get("cidade", "")[:80],
+                "fonte": fonte, "canal": canal}
         tel = re.sub(r"\D", "", novo["telefone"])
         duplicado = tel and any(
             re.sub(r"\D", "", l.get("telefone", "")) == tel
             and l.get("cep") == novo["cep"] and l.get("canal", "cliente") == canal
-            and novo["t"] - l["t"] < 3600
-            for l in LEADS)
+            and novo["t"] - l["t"] < 3600 for l in LEADS)
         if not duplicado:
             LEADS.append(novo)
             del LEADS[:-200]
@@ -141,27 +339,25 @@ def api_evento():
 
 @app.route("/api/stats")
 def api_stats():
-    # Painéis separados: padrão = só cliente do Diego (alerta dele).
-    # Vendedor: /api/stats?canal=vendedor | tudo: ?canal=todos
     canal = request.args.get("canal", "cliente").strip().lower()
     if canal not in ("cliente", "vendedor", "todos"):
         canal = "cliente"
     canais = ("cliente", "vendedor") if canal == "todos" else (canal,)
+
     def conta(tipo):
         return sum(STATS[(c, tipo)] for c in canais)
+
     leads = [l for l in LEADS if l.get("canal", "cliente") in canais]
     eventos = [e for e in EVENTOS if e.get("canal", "cliente") in canais]
     consultas = conta("consulta_verde") + conta("consulta_vermelha")
     contatos = conta("clique_whatsapp")
-    verde_sem_clique = sum(1 for l in leads if str(l.get("plano", "")).startswith("VERDE"))
-    vermelho_lead = sum(1 for l in leads if str(l.get("plano", "")).startswith("VERMELHO"))
     visitas = conta("visita")
     return jsonify(
-        canal=canal,
-        visitas=visitas, consultas=consultas,
+        canal=canal, visitas=visitas, consultas=consultas,
         verdes=conta("consulta_verde"), vermelhas=conta("consulta_vermelha"),
         contatos_whatsapp=contatos, leads_total=len(leads),
-        verde_sem_clique=verde_sem_clique, vermelho_lead=vermelho_lead,
+        verde_sem_clique=sum(1 for l in leads if str(l.get("plano", "")).startswith("VERDE")),
+        vermelho_lead=sum(1 for l in leads if str(l.get("plano", "")).startswith("VERMELHO")),
         taxa_consulta_pct=round(100 * consultas / visitas, 1) if visitas else 0,
         taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
         ultimos=eventos[-30:], leads=list(reversed(leads[-50:])),
@@ -172,9 +368,17 @@ def api_stats():
 def index():
     return PAGINA
 
+
 @app.route("/vendedor")
 def vendedor():
-    return PAGINA.replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! Número fora da fachada NÃO abre opção de jogar venda: só abre se a mesma CDOI atender o condomínio, ou se for CDOE com distância confirmada até 150m da casa do cliente. Sem essa confirmação, continua sem via.</p>")
+    return PAGINA.replace(
+        "const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace(
+        "Infinity — Consulte a viabilidade NIO Fibra",
+        "Infinity Vendedor — Consulte e venda NIO Fibra").replace(
+        "<h1>Infinity</h1><p>NIO Fibra</p>",
+        "<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte e venda. Comissão: 600 R$240 | "
+        "800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! CDOI só o próprio "
+        "condomínio; CDOE só fachada livre com distância confirmada até 150m.</p>")
 
 
 PAGINA = """<!DOCTYPE html>
@@ -190,22 +394,25 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 #resultado{margin-top:16px;padding:14px;border-radius:12px;display:none}
 .ok{background:#0a5c2e}.nao{background:#7a1f1f}
 .plano{background:#123a6e;border-radius:12px;padding:12px;margin:8px 0}
+iframe.mapa{width:100%;height:260px;border:0;border-radius:12px;margin-top:10px;background:#123a6e}
+a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px;border-radius:12px;font-weight:800;text-decoration:none;margin:10px 0}
 </style></head><body><div class="card">
 <h1>Infinity</h1><p>NIO Fibra</p>
 <div class="plano">600 mega — R$ 110/mês</div>
 <div class="plano">800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</div>
 <div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
 <p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
-
-<a href="#cep" onclick="document.getElementById('cep').focus()" style="display:block;text-align:center;background:#25d366;color:#fff;padding:16px;border-radius:12px;font-weight:800;text-decoration:none;margin:14px 0">Consultar e fechar hoje</a>
+<a href="#cep" onclick="document.getElementById('cep').focus()" class="btn">Consultar e fechar hoje</a>
 <label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
 <label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
-<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B"><label>Complemento / Casa</label><input id="complemento" placeholder="Casa 2, apto, fundos">
+<label>Nome da rua</label><input id="rua" placeholder="Ex.: Rua Pio X (obrigatório se o CEP for único da cidade)">
+<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B">
+<label>Complemento / Casa / Bloco / Apartamento</label><input id="complemento" placeholder="Casa 2, apto, fundos">
 <div id="endereco"></div>
 <button onclick="consultar()">Consultar viabilidade</button>
 <div id="resultado"></div>
-
+<div id="mapaBox"></div>
 <div id="fechar" style="display:none">
 <label>Seu nome</label><input id="nome" placeholder="Nome completo">
 <label>Seu telefone / WhatsApp</label><input id="telefone" inputmode="tel" placeholder="(21) 99999-9999">
@@ -222,7 +429,6 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </select>
 <button onclick="enviar()">Enviar e fechar pelo WhatsApp</button>
 </div>
-
 <div id="lead" style="display:none">
 <label>Seu telefone / WhatsApp</label><input id="telefoneLead" inputmode="tel" placeholder="(21) 99999-9999">
 <button onclick="enviarLead()">Me avisa quando chegar</button>
@@ -230,9 +436,12 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </div>
 <script>
 let dadosEndereco = {};
+const MODO_VENDEDOR = false;
+let fachadaIndicada = ''; let cdoesRota = []; let ultimoResultado = {};
 const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || (location.pathname.startsWith('/vendedor') ? 'vendedor' : '');
 fetch('/api/evento?tipo=visita&fonte=' + encodeURIComponent(FONTE) + '&detalhe=' + encodeURIComponent(FONTE));
 const $ = id => document.getElementById(id);
+const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 $('cep').addEventListener('input', async e => {
   const cep = e.target.value.replace(/\\D/g,'');
   if (cep.length !== 8) return;
@@ -241,57 +450,87 @@ $('cep').addEventListener('input', async e => {
     const d = await r.json();
     if (!d.erro) {
       dadosEndereco = d;
-      $('endereco').innerHTML = '<p><strong>' + d.logradouro + '</strong> — ' +
-        d.bairro + ', ' + d.localidade + '/' + d.uf + '</p>';
+      if (d.logradouro && !$('rua').value) $('rua').value = d.logradouro;
+      $('endereco').innerHTML = '<p><strong>' + esc(d.logradouro || 'CEP único da cidade — informe o nome da rua') + '</strong> — ' +
+        esc(d.bairro) + ', ' + esc(d.localidade) + '/' + esc(d.uf) + '</p>';
     }
   } catch (_) {}
 });
+function ruaAtual(){ return $('rua').value.trim() || dadosEndereco.logradouro || ''; }
+function mostrarMapa(d){
+  let h = '';
+  if (d.mapa_embed) h += '<p><strong>Mapa do endereço</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.mapa_embed) + '"></iframe>';
+  if (d.streetview_embed) h += '<p><strong>Foto da fachada (Street View, quando disponível — confira o número)</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.streetview_embed) + '"></iframe>';
+  h += '<a class="btn" target="_blank" href="' + esc(d.streetview_url || d.mapa_url) + '">Abrir fachada no Google Maps</a>';
+  $('mapaBox').innerHTML = h;
+}
 async function consultar() {
   const cep = $('cep').value.replace(/\\D/g,'');
-  const numero = ($('numero').value.match(/\d+/)||[''])[0];
+  const numero = ($('numero').value.match(/\\d+/)||[''])[0];
   const box = $('resultado');
-  box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando…';
-  const r = await fetch('/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero + '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) + '&bairro=' + encodeURIComponent(dadosEndereco.bairro||'') + '&fonte=' + encodeURIComponent(FONTE));
+  box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando DFV + mapa…';
+  $('mapaBox').innerHTML = '';
+  const qs = '/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero +
+    '&rua=' + encodeURIComponent(ruaAtual()) +
+    '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) +
+    '&bairro=' + encodeURIComponent(dadosEndereco.bairro||'') +
+    '&fonte=' + encodeURIComponent(FONTE);
+  const r = await fetch(qs);
   const d = await r.json();
-  const deuVia = d.ok && d.viavel && !!numero && d.numero_na_lista;
-  if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));} 
+  ultimoResultado = d;
+  mostrarMapa(d);
+  const deuVia = d.ok && d.numero_na_lista;
+  fachadaIndicada = d.fachada_indicada || ''; cdoesRota = d.cdoes || [];
+  if (deuVia) {
+    $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value;
+    if($('telefoneTopo').value.replace(/\\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));}
     box.className = 'ok';
-    box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
-      '<br>Número da fachada confirmado: <strong>' + numero + '</strong>' +
-      '<br>Preencha abaixo para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
-    $('fechar').style.display = 'block';
-    $('lead').style.display = 'none';
+    box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + esc(d.endereco) +
+      '<br>Número da fachada confirmado: <strong>' + esc(numero) + '</strong>' +
+      ($('complemento').value ? '<br>Complemento confirmado na via: <strong>' + esc($('complemento').value) + '</strong>' : '') +
+      '<br>Confira sua casa no mapa/foto da fachada abaixo e preencha para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
+    $('fechar').style.display = 'block'; $('lead').style.display = 'none';
+  } else if (MODO_VENDEDOR && d.ok && d.fachada_indicada && d.distancia_confirmada) {
+    box.className = 'ok';
+    box.innerHTML = '<strong>Número fora da fachada, mas tem fachada livre confirmada até 150m.</strong><br>' +
+      'Fachada indicada pra jogar: <strong>' + esc(d.fachada_indicada) + '</strong> — distância confirmada: <strong>' + esc(d.distancia_m) + 'm</strong><br>' +
+      'CDO(s): ' + esc(cdoesRota.join(', ')) + '<br>Confira no mapa/foto e preencha a ficha abaixo.';
+    $('nome').value = $('nomeTopo').value; $('telefone').value = $('telefoneTopo').value;
+    $('fechar').style.display = 'block'; $('lead').style.display = 'none';
   } else {
     box.className = 'nao';
-    box.innerHTML = (d.viavel
-      ? '<strong>Sem via confirmada no seu número.</strong><br>A rua tem fachada, mas seu número/complemento não está nela. Não abre opção de jogar venda em outro número sem confirmar: condomínio só se a mesma CDOI atender ele; CDOE só com distância confirmada até 150m da sua casa. Passou de 150m ou é condomínio do lado, continua sem via.'
-      : '<strong>Sem viabilidade neste CEP.</strong><br>Nenhuma fachada no DFV aqui, e nada do lado abre opção de jogar venda.')
-      + '<br>Confirme quadra/lote/complemento e deixe seu telefone que a gente confere e te avisa.';
-    $('fechar').style.display = 'none';
-    $('lead').style.display = 'block';
-    if($('telefoneTopo').value.replace(/\D/g,'').length>=10){$('telefoneLead').value=$('telefoneTopo').value;fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));}
+    let extra = '';
+    if (MODO_VENDEDOR && d.fachada_candidata) extra = '<br>Fachada candidata: <strong>' + esc(d.fachada_candidata) + '</strong> (não liberada automaticamente).';
+    if (MODO_VENDEDOR && d.motivo_bloqueio) extra += '<br>' + esc(d.motivo_bloqueio);
+    if (MODO_VENDEDOR && cdoesRota.length) extra += '<br>CDO(s): ' + esc(cdoesRota.join(', '));
+    box.innerHTML = (d.cep_unico
+      ? '<strong>CEP único: falta confirmar a rua.</strong><br>Informe o nome da rua acima e consulte de novo — a viabilidade é pelo nome da rua no DFV. Sem confirmar rua/número, não abre venda.'
+      : '<strong>Sem viabilidade confirmada no seu número.</strong><br>Confira sua casa no mapa/foto da fachada abaixo, confirme rua/número/quadra/lote/complemento e deixe seu telefone que a gente confere e te avisa.')
+      + extra;
+    $('fechar').style.display = 'none'; $('lead').style.display = 'block';
+    if($('telefoneTopo').value.replace(/\\D/g,'').length>=10){$('telefoneLead').value=$('telefoneTopo').value;fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));}
   }
+}
+function enderecoMsg(){
+  return (ruaAtual() || '') + ', ' + $('numero').value + ' ' + $('complemento').value +
+    ' - ' + (dadosEndereco.bairro || '') + ', ' +
+    (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '');
 }
 function enviar() {
   fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&fonte='+encodeURIComponent(FONTE));
   const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
     'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
-    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value + ' ' + $('complemento').value +
-    ' - ' + (dadosEndereco.bairro || '') + ', ' +
-    (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
-    '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
+    '. Endereço: ' + enderecoMsg() + '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
     '. E-mail: ' + $('email').value + '. Plano desejado: ' + $('plano').value +
-    '. Pode fazer a consulta de aprovação para mim?';
+    '. Pode fazer a consulta de aprovação para mim?' +
+    (MODO_VENDEDOR && fachadaIndicada ? ' Fachada indicada: ' + fachadaIndicada + '. CDO(s): ' + cdoesRota.join(', ') + '.' : '');
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 function enviarLead() {
   fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));
-  const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade no meu endereço. ' +
+  const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade confirmada no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
-    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value + ' ' + $('complemento').value +
-    ' - ' + (dadosEndereco.bairro || '') + ', ' +
-    (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
-    '. CEP: ' + $('cep').value + '.';
+    '. Endereço: ' + enderecoMsg() + '. CEP: ' + $('cep').value + '.';
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 </script></body></html>"""
