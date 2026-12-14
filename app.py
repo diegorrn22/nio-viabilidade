@@ -86,7 +86,7 @@ def index():
 PAGINA = """<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NIO Fibra — Consulte a viabilidade</title>
+<title>Infinity — Consulte a viabilidade NIO Fibra</title>
 <style>
 body{font-family:system-ui,sans-serif;background:#061a33;color:#fff;margin:0;padding:20px}
 .card{max-width:520px;margin:auto;background:#0b2a52;border-radius:16px;padding:24px}
@@ -97,7 +97,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 .ok{background:#0a5c2e}.nao{background:#7a1f1f}
 .plano{background:#123a6e;border-radius:12px;padding:12px;margin:8px 0}
 </style></head><body><div class="card">
-<h1>NIO Fibra</h1>
+<h1>Infinity</h1><p>NIO Fibra</p>
 <div class="plano">600 mega — R$ 110/mês</div>
 <div class="plano">800 mega — R$ 140/mês + chip de 15 GB</div>
 <div class="plano">1 giga — R$ 170/mês + chip incluso</div>
