@@ -92,8 +92,10 @@ def api_viabilidade():
             n.split()[0].strip(",") == numero for n in resultado["numeros"]
         )
     deu = bool(resultado.get("viavel") and (resultado.get("numero_na_lista") or not numero))
+    # Só conta consulta de cliente de verdade (vinda da página). Teste interno
+    # direto na API (sem origem=site) não polui o painel/relatório.
     if request.args.get("origem") == "site":
-      registrar("consulta_verde" if deu else "consulta_vermelha", cep[:5] + " " + str(resultado.get("bairro_cidade", ""))[:60])
+        registrar("consulta_verde" if deu else "consulta_vermelha", cep[:5] + " " + str(resultado.get("bairro_cidade", ""))[:60])
     return jsonify(resultado)
 
 
@@ -153,6 +155,8 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
 
 <a href="#cep" onclick="document.getElementById('cep').focus()" style="display:block;text-align:center;background:#25d366;color:#fff;padding:16px;border-radius:12px;font-weight:800;text-decoration:none;margin:14px 0">Consultar e fechar hoje</a>
+<label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
+<label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
 <label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123">
 <div id="endereco"></div>
@@ -206,7 +210,7 @@ async function consultar() {
   const r = await fetch('/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero);
   const d = await r.json();
   const deuVia = d.ok && d.viavel && (d.numero_na_lista || !numero);
-  if (deuVia) {
+  if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente'));} 
     box.className = 'ok';
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
       '<br>Número da fachada confirmado: <strong>' + numero + '</strong>' +
