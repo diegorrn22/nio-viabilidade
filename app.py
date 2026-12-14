@@ -92,7 +92,8 @@ def api_viabilidade():
             n.split()[0].strip(",") == numero for n in resultado["numeros"]
         )
     deu = bool(resultado.get("viavel") and (resultado.get("numero_na_lista") or not numero))
-    registrar("consulta_verde" if deu else "consulta_vermelha", cep[:5] + " " + str(resultado.get("bairro_cidade", ""))[:60])
+    if request.args.get("origem") == "site":
+      registrar("consulta_verde" if deu else "consulta_vermelha", cep[:5] + " " + str(resultado.get("bairro_cidade", ""))[:60])
     return jsonify(resultado)
 
 
@@ -202,7 +203,7 @@ async function consultar() {
   const numero = $('numero').value.trim();
   const box = $('resultado');
   box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando…';
-  const r = await fetch('/api/viabilidade?cep=' + cep + '&numero=' + numero);
+  const r = await fetch('/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero);
   const d = await r.json();
   const deuVia = d.ok && d.viavel && (d.numero_na_lista || !numero);
   if (deuVia) {
