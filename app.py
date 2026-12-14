@@ -99,9 +99,9 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </style></head><body><div class="card">
 <h1>Infinity</h1><p>NIO Fibra</p>
 <div class="plano">600 mega — R$ 110/mês</div>
-<div class="plano">800 mega — R$ 140/mês + chip de 15 GB</div>
-<div class="plano">1 giga — R$ 170/mês + chip incluso</div>
-<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias.</p>
+<div class="plano">800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</div>
+<div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
+<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!</p>
 
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
 <label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123">
@@ -117,8 +117,8 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <label>Plano desejado</label>
 <select id="plano">
 <option>600 mega — R$ 110/mês</option>
-<option>800 mega — R$ 140/mês + chip de 15 GB</option>
-<option>1 giga — R$ 170/mês + chip incluso</option>
+<option>800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</option>
+<option>1 giga — R$ 170/mês + chip GRÁTIS</option>
 </select>
 <button onclick="enviar()">Enviar e fechar pelo WhatsApp</button>
 </div>
