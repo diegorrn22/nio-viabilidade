@@ -151,7 +151,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
 <p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
 
-<a href="https://wa.me/5521967008881?text=Quero%20fechar%20NIO%20Fibra%20hoje" onclick="fetch('/api/evento?tipo=clique_whatsapp')" style="display:block;text-align:center;background:#25d366;color:#fff;padding:16px;border-radius:12px;font-weight:800;text-decoration:none;margin:14px 0">Fechar agora pelo WhatsApp</a>
+<a href="#cep" onclick="document.getElementById('cep').focus()" style="display:block;text-align:center;background:#25d366;color:#fff;padding:16px;border-radius:12px;font-weight:800;text-decoration:none;margin:14px 0">Consultar e fechar hoje</a>
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
 <label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123">
 <div id="endereco"></div>
