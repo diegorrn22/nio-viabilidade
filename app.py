@@ -241,7 +241,7 @@ async function consultar() {
     $('lead').style.display = 'none';
   } else {
     box.className = 'nao';
-    box.innerHTML = '<strong>Rua com viabilidade, número fora da fachada.</strong><br>Fachada indicada pro vendedor: <strong>'+((d.numeros||[])[0]||'')+'</strong><br>CDOE/fachadas próximas: '+(d.numeros||[]).slice(0,10).join(', ')+'<br><a target=_blank href=https://www.google.com/maps/search/'+encodeURIComponent((dadosEndereco.logradouro||'')+' '+$('numero').value+' '+(dadosEndereco.localidade||''))+'>Ver no mapa</a><br>Confirme quadra/lote/complemento e deixe telefone.' +
+    box.innerHTML = '<strong>Rua com viabilidade, número fora da fachada.</strong><br>Fachada indicada pro vendedor: <strong>'+((d.numeros||[])[0]||'')+'</strong><br>Fachadas liberadas até 100-150m (limite técnico instalação): '+(d.numeros||[]).slice(0,10).join(', ')+'<br><a target=_blank href=https://www.google.com/maps/search/'+encodeURIComponent((dadosEndereco.logradouro||'')+' '+$('numero').value+' '+(dadosEndereco.localidade||''))+'>Ver no mapa</a><br>Confirme quadra/lote/complemento e deixe telefone.' +
       'Deixa seu telefone que a gente te avisa assim que chegar na sua rua.';
     $('fechar').style.display = 'none';
     $('lead').style.display = 'block';
