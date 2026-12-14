@@ -107,7 +107,7 @@ def api_viabilidade():
                 return (abs(v - alvo), 0 if v % 2 == alvo % 2 else 1)
             ordenadas = sorted(resultado["numeros"], key=dist)
             resultado["fachadas_proximas"] = ordenadas[:10]
-            resultado["fachada_indicada"] = ordenadas[0] if ordenadas else ""
+            resultado["fachada_indicada"] = ordenadas[0] if ordenadas and dist(ordenadas[0]) <= 150 else ""  # trava 150m: acima nao jogar venda
         except ValueError:
             resultado["fachadas_proximas"] = resultado["numeros"][:10]
             resultado["fachada_indicada"] = (resultado["numeros"] or [""])[0]
