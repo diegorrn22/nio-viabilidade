@@ -23,6 +23,7 @@ DFV_URL = "https://nio-gc-tickets-production.up.railway.app/consultas/dfv/"
 WHATSAPP = "5521967008881"
 STATS = Counter()
 EVENTOS = []
+LEADS = []
 
 def registrar(tipo, detalhe=""):
     STATS[tipo] += 1
@@ -100,6 +101,14 @@ def api_evento():
     tipo = request.args.get("tipo", "")[:40]
     if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta"):
         registrar(tipo, request.args.get("detalhe", "")[:80])
+    if tipo in ("clique_whatsapp", "clique_lead"):
+        LEADS.append({"t": int(time.time()), "tipo": tipo,
+            "nome": request.args.get("nome", "")[:80],
+            "telefone": request.args.get("telefone", "")[:30],
+            "plano": request.args.get("plano", "")[:80],
+            "cep": request.args.get("cep", "")[:12],
+            "cidade": request.args.get("cidade", "")[:80]})
+        del LEADS[:-200]
     return jsonify(ok=True)
 
 
@@ -113,7 +122,7 @@ def api_stats():
         contatos_whatsapp=contatos,
         taxa_consulta_pct=round(100 * consultas / STATS["visita"], 1) if STATS["visita"] else 0,
         taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
-        ultimos=EVENTOS[-30:],
+        ultimos=EVENTOS[-30:], leads=list(reversed(LEADS[-50:])),
     )
 
 
@@ -211,7 +220,7 @@ async function consultar() {
   }
 }
 function enviar() {
-  fetch('/api/evento?tipo=clique_whatsapp');
+  fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')));
   const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
     'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
     '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
@@ -223,7 +232,7 @@ function enviar() {
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 function enviarLead() {
-  fetch('/api/evento?tipo=clique_lead');
+  fetch('/api/evento?tipo=clique_lead&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')));
   const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
     '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
