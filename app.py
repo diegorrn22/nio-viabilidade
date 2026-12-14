@@ -241,7 +241,7 @@ async function consultar() {
     $('lead').style.display = 'none';
   } else {
     box.className = 'nao';
-    box.innerHTML = '<strong>Ainda não tem viabilidade neste endereço.</strong><br>' +
+    box.innerHTML = '<strong>Rua com viabilidade, número fora da fachada.</strong><br>Fachadas próximas/CDOE: '+(d.numeros||[]).slice(0,10).join(', ')+'<br>Confirme quadra/lote/complemento e deixe telefone.' +
       'Deixa seu telefone que a gente te avisa assim que chegar na sua rua.';
     $('fechar').style.display = 'none';
     $('lead').style.display = 'block';
