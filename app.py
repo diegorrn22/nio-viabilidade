@@ -179,7 +179,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
 <label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
-<label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123">
+<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B"><label>Complemento / Casa</label><input id="complemento" placeholder="Casa 2, apto, fundos">
 <div id="endereco"></div>
 <button onclick="consultar()">Consultar viabilidade</button>
 <div id="resultado"></div>
@@ -226,7 +226,7 @@ $('cep').addEventListener('input', async e => {
 });
 async function consultar() {
   const cep = $('cep').value.replace(/\\D/g,'');
-  const numero = $('numero').value.trim();
+  const numero = ($('numero').value.match(/\d+/)||[''])[0];
   const box = $('resultado');
   box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando…';
   const r = await fetch('/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero + '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) + '&bairro=' + encodeURIComponent(dadosEndereco.bairro||'') + '&fonte=' + encodeURIComponent(FONTE));
@@ -252,7 +252,7 @@ function enviar() {
   fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&fonte='+encodeURIComponent(FONTE));
   const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
     'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
-    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
+    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value + ' ' + $('complemento').value +
     ' - ' + (dadosEndereco.bairro || '') + ', ' +
     (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
     '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
@@ -264,7 +264,7 @@ function enviarLead() {
   fetch('/api/evento?tipo=clique_lead&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')));
   const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
-    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
+    '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value + ' ' + $('complemento').value +
     ' - ' + (dadosEndereco.bairro || '') + ', ' +
     (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '') +
     '. CEP: ' + $('cep').value + '.';
