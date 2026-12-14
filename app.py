@@ -199,7 +199,7 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 <label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
 <label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
 <label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
-<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B"><label>Complemento / Casa</label><input id="complemento" placeholder="Casa 2, apto, fundos">
+<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B"><label>Complemento / Casa / Bloco / Apartamento</label><input id="complemento" placeholder="Casa 2, apto, fundos">
 <div id="endereco"></div>
 <button onclick="consultar()">Consultar viabilidade</button>
 <div id="resultado"></div>
