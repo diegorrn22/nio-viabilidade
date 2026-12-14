@@ -61,7 +61,15 @@ def consultar_dfv(cep: str) -> dict:
         numeros = [n.strip() for n in re.split(r"[,\n]", mm.group(1)) if n.strip()]
     # ~~numero~~ no DFV = fachada ocupada; nao indicar pro vendedor.
     livres = [n for n in numeros if not n.startswith("~~")]
-    cdoes = re.findall(r"CDOE?-\d+", campo("CDO(s)"))
+    # CDOI (condominio) e CDOE (rua) sao rotas diferentes: capturar as duas.
+    cdoes = re.findall(r"CDO[EI]?-\d+", campo("CDO(s)"))
+    tem_cdoi = any(c.startswith("CDOI") for c in cdoes)
+    tem_cdoe = any(c.startswith("CDOE") for c in cdoes)
+    # Regra Diego 14/12: CDOE pode proximidade ate 150; CDOI so atende o
+    # proprio condominio, proximidade nao abre venda. Rota mista ou sem
+    # identificacao nao indica fachada vizinha (conferir antes de prometer).
+    tipo_rota = "CDOI" if tem_cdoi else ("CDOE" if tem_cdoe else "CDO")
+    pode_proximidade = tem_cdoe and not tem_cdoi
     return {
         "ok": True,
         "viavel": bool(livres),
@@ -71,6 +79,9 @@ def consultar_dfv(cep: str) -> dict:
         "faixa_aprovacao": campo("Faixa de Aprovação"),
         "numeros": livres,
         "cdoes": cdoes,
+        "tipo_rota": tipo_rota,
+        "pode_proximidade": pode_proximidade,
+        "hp_livres": len(livres),
         "resumo": bruto,
     }
 
@@ -106,11 +117,34 @@ def api_viabilidade():
                 v = int(m.group(1))
                 return (abs(v - alvo), 0 if v % 2 == alvo % 2 else 1)
             ordenadas = sorted(resultado["numeros"], key=dist)
-            resultado["fachadas_proximas"] = ordenadas[:10]
-            resultado["fachada_indicada"] = ordenadas[0] if ordenadas and dist(ordenadas[0])[0] <= 150 else ""  # trava 150m/CDOI condominio mesma CDOI: acima nao jogar venda
+            if resultado.get("numero_na_lista"):
+                # Numero exato do cliente na fachada (vale CDOI e CDOE),
+                # com HP livre: abre venda.
+                resultado["fachada_indicada"] = numero
+                resultado["fachadas_proximas"] = ordenadas[:10]
+                resultado["motivo_bloqueio"] = ""
+            elif not resultado.get("pode_proximidade"):
+                # CDOI/condominio ou rota nao identificada: fachada do
+                # vizinho nao instala aqui. Nao indicar, nao jogar venda.
+                resultado["fachada_indicada"] = ""
+                resultado["fachadas_proximas"] = []
+                resultado["motivo_bloqueio"] = (
+                    "CDOI/condominio: so abre se atender o proprio condominio"
+                    if resultado.get("tipo_rota") == "CDOI"
+                    else "rota nao identificada como CDOE: conferir antes de indicar"
+                )
+            elif ordenadas and dist(ordenadas[0])[0] <= 150:
+                resultado["fachada_indicada"] = ordenadas[0]
+                resultado["fachadas_proximas"] = ordenadas[:10]
+                resultado["motivo_bloqueio"] = ""
+            else:
+                resultado["fachada_indicada"] = ""
+                resultado["fachadas_proximas"] = []
+                resultado["motivo_bloqueio"] = "fachada livre acima de 150: nao jogar venda"
         except ValueError:
-            resultado["fachadas_proximas"] = resultado["numeros"][:10]
-            resultado["fachada_indicada"] = (resultado["numeros"] or [""])[0]
+            resultado["fachada_indicada"] = ""
+            resultado["fachadas_proximas"] = []
+            resultado["motivo_bloqueio"] = "numero nao numerico: conferir quadra/lote/complemento"
     deu = bool(resultado.get("viavel") and (resultado.get("numero_na_lista") or not numero))
     # Só conta consulta de cliente de verdade (vinda da página). Teste interno
     # direto na API (sem origem=site) não polui o painel/relatório.
@@ -172,7 +206,7 @@ def index():
 
 @app.route("/vendedor")
 def vendedor():
-    return PAGINA.replace("const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! Se número não der via mas rua tiver, use fachada/CDOE mais próxima como referência e confirme quadra/lote/complemento.</p>")
+    return PAGINA.replace("const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! CDOE: fachada livre até 150 pode indicar. CDOI/condomínio: só abre se atender o próprio condomínio, vizinho não instala. Confirme quadra/lote/complemento.</p>")
 
 
 PAGINA = """<!DOCTYPE html>
@@ -257,7 +291,7 @@ async function consultar() {
   if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));} 
     box.className = 'ok';
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
-      '<br>Complemento confirmado na via: <strong>' + numero + '</strong>' +
+      '<br>Número confirmado na via: <strong>' + numero + '</strong>' + ($('complemento').value ? '<br>Complemento confirmado na via: <strong>' + $('complemento').value + '</strong>' : '') +
       '<br>Preencha abaixo para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
     $('fechar').style.display = 'block';
     $('lead').style.display = 'none';
