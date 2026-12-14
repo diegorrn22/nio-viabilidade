@@ -61,6 +61,12 @@ def consultar_dfv(cep: str) -> dict:
     }
 
 
+@app.after_request
+def cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
 @app.route("/api/viabilidade")
 def api_viabilidade():
     cep = re.sub(r"\D", "", request.args.get("cep", ""))
