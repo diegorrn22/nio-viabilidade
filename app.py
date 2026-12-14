@@ -257,7 +257,7 @@ async function consultar() {
   if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));} 
     box.className = 'ok';
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
-      '<br>Número da fachada confirmado: <strong>' + numero + '</strong>' +
+      '<br>Complemento confirmado na via: <strong>' + numero + '</strong>' +
       '<br>Preencha abaixo para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
     $('fechar').style.display = 'block';
     $('lead').style.display = 'none';
