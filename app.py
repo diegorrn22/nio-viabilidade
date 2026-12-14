@@ -95,7 +95,12 @@ def api_viabilidade():
     # Só conta consulta de cliente de verdade (vinda da página). Teste interno
     # direto na API (sem origem=site) não polui o painel/relatório.
     if request.args.get("origem") == "site":
-        registrar("consulta_verde" if deu else "consulta_vermelha", cep[:5] + " " + str(resultado.get("bairro_cidade", ""))[:60])
+        local = str(resultado.get("bairro_cidade", "") or "").strip()
+        if not local:
+            local = (request.args.get("bairro", "")[:40] + " " + request.args.get("cidade", "")[:40]).strip()
+        fonte = request.args.get("fonte", "")[:20]
+        registrar("consulta_verde" if deu else "consulta_vermelha",
+                  (cep[:5] + " " + local + (" [" + fonte + "]" if fonte else ""))[:100])
     return jsonify(resultado)
 
 
@@ -105,24 +110,36 @@ def api_evento():
     if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta"):
         registrar(tipo, request.args.get("detalhe", "")[:80])
     if tipo in ("clique_whatsapp", "clique_lead"):
-        LEADS.append({"t": int(time.time()), "tipo": tipo,
+        novo = {"t": int(time.time()), "tipo": tipo,
             "nome": request.args.get("nome", "")[:80],
             "telefone": request.args.get("telefone", "")[:30],
             "plano": request.args.get("plano", "")[:80],
             "cep": request.args.get("cep", "")[:12],
-            "cidade": request.args.get("cidade", "")[:80]})
-        del LEADS[:-200]
+            "cidade": request.args.get("cidade", "")[:80],
+            "fonte": request.args.get("fonte", "")[:20]}
+        # Mesmo telefone+CEP em 1h = mesmo lead, nao duplica no mapa.
+        tel = re.sub(r"\D", "", novo["telefone"])
+        duplicado = tel and any(
+            re.sub(r"\D", "", l.get("telefone", "")) == tel
+            and l.get("cep") == novo["cep"] and novo["t"] - l["t"] < 3600
+            for l in LEADS)
+        if not duplicado:
+            LEADS.append(novo)
+            del LEADS[:-200]
     return jsonify(ok=True)
 
 
 @app.route("/api/stats")
 def api_stats():
     consultas = STATS["consulta_verde"] + STATS["consulta_vermelha"]
-    contatos = STATS["clique_whatsapp"] + STATS["clique_lead"]
+    contatos = STATS["clique_whatsapp"]
+    verde_sem_clique = sum(1 for l in LEADS if str(l.get("plano", "")).startswith("VERDE"))
+    vermelho_lead = sum(1 for l in LEADS if str(l.get("plano", "")).startswith("VERMELHO"))
     return jsonify(
         visitas=STATS["visita"], consultas=consultas,
         verdes=STATS["consulta_verde"], vermelhas=STATS["consulta_vermelha"],
-        contatos_whatsapp=contatos,
+        contatos_whatsapp=contatos, leads_total=len(LEADS),
+        verde_sem_clique=verde_sem_clique, vermelho_lead=vermelho_lead,
         taxa_consulta_pct=round(100 * consultas / STATS["visita"], 1) if STATS["visita"] else 0,
         taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
         ultimos=EVENTOS[-30:], leads=list(reversed(LEADS[-50:])),
@@ -132,6 +149,10 @@ def api_stats():
 @app.route("/")
 def index():
     return PAGINA
+
+@app.route("/vendedor")
+def vendedor():
+    return PAGINA.replace("Infinity — Consulte a viabilidade NIO Fibra","Infinity Vendedor — Consulte e venda NIO Fibra").replace("<h1>Infinity</h1><p>NIO Fibra</p>","<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte, venda e acompanhe. Comissão: 600 R$240 | 800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora!</p>")
 
 
 PAGINA = """<!DOCTYPE html>
@@ -187,7 +208,8 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 </div>
 <script>
 let dadosEndereco = {};
-fetch('/api/evento?tipo=visita');
+const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || '';
+fetch('/api/evento?tipo=visita&detalhe=' + encodeURIComponent(FONTE));
 const $ = id => document.getElementById(id);
 $('cep').addEventListener('input', async e => {
   const cep = e.target.value.replace(/\\D/g,'');
@@ -207,10 +229,10 @@ async function consultar() {
   const numero = $('numero').value.trim();
   const box = $('resultado');
   box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando…';
-  const r = await fetch('/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero);
+  const r = await fetch('/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero + '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) + '&bairro=' + encodeURIComponent(dadosEndereco.bairro||'') + '&fonte=' + encodeURIComponent(FONTE));
   const d = await r.json();
   const deuVia = d.ok && d.viavel && (d.numero_na_lista || !numero);
-  if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente'));} 
+  if (deuVia) { $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value; if($('telefoneTopo').value.replace(/\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));} 
     box.className = 'ok';
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + d.endereco +
       '<br>Número da fachada confirmado: <strong>' + numero + '</strong>' +
@@ -223,10 +245,11 @@ async function consultar() {
       'Deixa seu telefone que a gente te avisa assim que chegar na sua rua.';
     $('fechar').style.display = 'none';
     $('lead').style.display = 'block';
+    if($('telefoneTopo').value.replace(/\D/g,'').length>=10){$('telefoneLead').value=$('telefoneTopo').value;fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));}
   }
 }
 function enviar() {
-  fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')));
+  fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&fonte='+encodeURIComponent(FONTE));
   const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
     'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
     '. Endereço: ' + (dadosEndereco.logradouro || '') + ', ' + $('numero').value +
