@@ -12,6 +12,7 @@ Cliente e vendedor (links separados, painéis separados):
   abre opção de jogar venda.
 Deploy: gunicorn app:app (Render, mesmo link).
 """
+import copy
 import html
 import math
 import threading
@@ -39,6 +40,7 @@ RUAS_CACHE = {}
 RUAS_LOCK = threading.Lock()
 VIACEP_CACHE = {}
 DFV_CACHE = {}
+DETALHE_CACHE = {}
 RUAS_DISCO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ruas_cache.json")
 try:
     with open(RUAS_DISCO, encoding="utf-8") as f:
@@ -67,6 +69,18 @@ def norm(s):
 
 
 def consultar_dfv(cep: str) -> dict:
+    # Cache 10 min por CEP: vendedor testando vários números da mesma
+    # rua não espera o DFV de novo a cada consulta.
+    hit = DFV_CACHE.get(cep)
+    if hit and time.time() - hit[0] < 600:
+        return copy.deepcopy(hit[1])
+    out = _consultar_dfv_sem_cache(cep)
+    if out.get("ok"):
+        DFV_CACHE[cep] = (time.time(), copy.deepcopy(out))
+    return out
+
+
+def _consultar_dfv_sem_cache(cep: str) -> dict:
     s = requests.Session()
     s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
     r = s.get(DFV_URL, timeout=30)
@@ -125,7 +139,7 @@ def viacep_cep(cep):
     if cep in VIACEP_CACHE:
         return VIACEP_CACHE[cep]
     try:
-        r = requests.get(f"https://viacep.com.br/ws/{cep}/json/", timeout=10)
+        r = requests.get(f"https://viacep.com.br/ws/{cep}/json/", timeout=5)
         d = r.json()
         out = d if isinstance(d, dict) and not d.get("erro") else {}
     except Exception:
@@ -141,7 +155,7 @@ def viacep_rua(uf, cidade, rua):
     try:
         r = requests.get(
             f"https://viacep.com.br/ws/{quote(uf)}/{quote(cidade)}/{quote(rua)}/json/",
-            timeout=15)
+            timeout=6)
         d = r.json()
         if not isinstance(d, list):
             return []
@@ -151,28 +165,50 @@ def viacep_rua(uf, cidade, rua):
         return []
 
 
-def geocodificar(consulta, numero=""):
-    """Geolocalizador (OSM/Nominatim). preciso=True só se a base tem o
-    número da casa; centro da rua NÃO confirma distância de 150m."""
+def geocodificar(consulta, numero="", rua="", cidade=""):
+    """Geolocalizador (OSM/Nominatim) VALIDADO.
+
+    preciso=True SÓ se a base tem o número exato NA MESMA rua e cidade.
+    Número igual em outra rua/cidade NÃO confirma nada (era a causa de
+    distância errada: 850m reais aparecendo como ~200m). Sem rua
+    conferindo, devolve None: mapa/foto pelo endereço digitado, sem
+    coordenada inventada. Centro da rua nunca confirma 150m."""
     if not consulta:
         return None
-    if consulta in GEO_CACHE:
-        return GEO_CACHE[consulta]
+    chave = (consulta, str(numero), norm(rua), norm(cidade))
+    if chave in GEO_CACHE:
+        return GEO_CACHE[chave]
     out = None
     try:
         r = requests.get("https://nominatim.openstreetmap.org/search",
-                         params={"format": "json", "limit": 1, "addressdetails": 1, "q": consulta},
-                         headers={"User-Agent": "InfinityNIO-viabilidade/1.0"}, timeout=10)
-        d = r.json()
-        if d:
-            hn = str((d[0].get("address") or {}).get("house_number", ""))
-            out = {"lat": float(d[0]["lat"]), "lon": float(d[0]["lon"]),
-                   "preciso": bool(numero and hn == str(numero)),
-                   "numero_base": hn,
-                   "consulta": consulta}
+                         params={"format": "json", "limit": 5, "addressdetails": 1, "q": consulta},
+                         headers={"User-Agent": "InfinityNIO-viabilidade/1.0"}, timeout=4)
+        rua_n, cidade_n = norm(rua), norm(cidade)
+        melhor = None
+        for item in r.json() or []:
+            end = item.get("address") or {}
+            hn = str(end.get("house_number", ""))
+            via = norm(end.get("road") or end.get("pedestrian") or end.get("path") or "")
+            cid = norm(end.get("city") or end.get("town") or end.get("municipality") or end.get("village") or "")
+            rua_ok = bool(rua_n and via and (rua_n in via or via in rua_n))
+            cidade_ok = bool(not cidade_n or (cid and (cidade_n in cid or cid in cidade_n)))
+            if rua and not rua_ok:
+                continue
+            if not cidade_ok:
+                continue
+            cand = {"lat": float(item["lat"]), "lon": float(item["lon"]),
+                    "preciso": bool(numero and hn == str(numero) and rua_ok and cidade_ok),
+                    "numero_base": hn, "rua_base": via, "cidade_base": cid,
+                    "consulta": consulta}
+            if cand["preciso"]:
+                melhor = cand
+                break
+            if melhor is None:
+                melhor = cand
+        out = melhor
     except Exception:
         out = None
-    GEO_CACHE[consulta] = out
+    GEO_CACHE[chave] = out
     return out
 
 
@@ -203,7 +239,7 @@ def _ruas_do_codigo(sessao, token, codigo, uf, cidade_norm):
     try:
         r = sessao.post(CDOE_URL, data={"csrfmiddlewaretoken": token, "codigo": codigo,
                                         "uf": uf, "cidade": cidade_norm},
-                        headers={"Referer": CDOE_URL}, timeout=25)
+                        headers={"Referer": CDOE_URL}, timeout=12)
     except requests.RequestException:
         return []
     t = html.unescape(r.text)
@@ -305,7 +341,7 @@ def _numeros_de_rota(codigo, rua_idx, uf, cidade_norm, cookies, token):
     if rua_idx:
         data["rua_idx"] = rua_idx
     try:
-        r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=25)
+        r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=12)
     except requests.RequestException:
         return []
     t = html.unescape(r.text)
@@ -323,6 +359,10 @@ def detalhe_por_codigos(codigos, uf, cidade, rua):
     """CEP normal: números livres de cada CDOE que atende essa rua."""
     if not (codigos and uf and cidade and rua):
         return []
+    chave = (tuple(codigos[:20]), uf, norm(cidade), norm(rua))
+    hit = DETALHE_CACHE.get(chave)
+    if hit and time.time() - hit[0] < 600:
+        return copy.deepcopy(hit[1])
     sessao, token = _sessao_cdoe()
     cookies = sessao.cookies.get_dict()
     cidade_norm = norm(cidade)
@@ -345,6 +385,7 @@ def detalhe_por_codigos(codigos, uf, cidade, rua):
         for item in ex.map(trabalho, codigos[:20]):
             if item:
                 detalhe.append(item)
+    DETALHE_CACHE[chave] = (time.time(), copy.deepcopy(detalhe))
     return detalhe
 
 
@@ -366,7 +407,7 @@ def numeros_da_rua(idx, rua):
         if rota["rua_idx"]:
             data["rua_idx"] = rota["rua_idx"]
         try:
-            r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=25)
+            r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=12)
         except requests.RequestException:
             return rota["codigo"], []
         t = html.unescape(r.text)
@@ -518,7 +559,7 @@ def api_viabilidade():
     endereco_busca = ", ".join(x for x in [
         f"{rua_final} {numero}".strip(), bairro_final,
         f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
-    geo = geocodificar(endereco_busca, numero)
+    geo = geocodificar(endereco_busca, numero, rua_final, cidade)
     resultado["geo"] = geo
     resultado["endereco_busca"] = endereco_busca
     q = quote(endereco_busca)
@@ -581,18 +622,25 @@ def api_viabilidade():
         candidatas = sorted(
             [c for c in cdoes_rua if c["numero_mais_proximo"]],
             key=lambda c: (c["diferenca_numero"] is None,
-                           c["diferenca_numero"] or 0))[:12]
-        for c in candidatas:
+                           c["diferenca_numero"] or 0))[:5]
+
+        def _dist_candidata(c):
             num_c = str(_num_int(c["numero_mais_proximo"]) or "")
             if not num_c or num_c == numero:
-                continue
+                return
             busca_c = ", ".join(x for x in [
                 f"{rua_final} {num_c}".strip(), bairro_final,
                 f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
-            geo_c = geocodificar(busca_c, num_c)
-            if geo_c and (geo_c["lat"], geo_c["lon"]) != (geo["lat"], geo["lon"]):
+            geo_c = geocodificar(busca_c, num_c, rua_final, cidade)
+            # Só distância CONFIRMADA entra no sistema. Estimativa em
+            # metros não é mostrada: foi o que fez 850m virar "200m".
+            if geo_c and geo["preciso"] and geo_c["preciso"] and \
+                    (geo_c["lat"], geo_c["lon"]) != (geo["lat"], geo["lon"]):
                 c["distancia_m"] = haversine_m(geo, geo_c)
-                c["distancia_confirmada"] = bool(geo["preciso"] and geo_c["preciso"])
+                c["distancia_confirmada"] = True
+
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            list(ex.map(_dist_candidata, candidatas))
     cdoes_rua.sort(key=lambda c: (
         not c["atende_numero"],
         c["distancia_m"] if c["distancia_confirmada"] and c["distancia_m"] is not None
@@ -645,7 +693,7 @@ def api_viabilidade():
                     busca_c = ", ".join(x for x in [
                         f"{rua_final} {num_c}".strip(), bairro_final,
                         f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
-                    geo_c = geocodificar(busca_c, num_c)
+                    geo_c = geocodificar(busca_c, num_c, rua_final, cidade)
                     if geo and geo_c and geo["preciso"] and geo_c["preciso"]:
                         d_m = haversine_m(geo, geo_c)
                         resultado["distancia_m"] = d_m
@@ -686,7 +734,7 @@ def api_viabilidade():
         busca_c = ", ".join(x for x in [
             f"{rua_final} {perto_num}".strip(), bairro_final,
             f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
-        geo_c = geocodificar(busca_c, perto_num)
+        geo_c = geocodificar(busca_c, perto_num, rua_final, cidade)
         if geo_c:
             pt_cdoe = {"numero": perto_num, "tipo": "cdoe",
                        "codigo": perto_codigo, "lat": geo_c["lat"],
@@ -700,7 +748,7 @@ def api_viabilidade():
                 rr = requests.get(
                     "https://router.project-osrm.org/route/v1/foot/"
                     f"{pt_cdoe['lon']},{pt_cdoe['lat']};{pt_cliente['lon']},{pt_cliente['lat']}",
-                    params={"overview": "full", "geometries": "geojson"}, timeout=10)
+                    params={"overview": "full", "geometries": "geojson"}, timeout=5)
                 rotas_osrm = rr.json().get("routes") or []
                 if rotas_osrm:
                     dist_rota = int(round(rotas_osrm[0]["distance"]))
@@ -738,7 +786,7 @@ def api_viabilidade():
         end_f = ", ".join(x for x in [
             f"{rua_final} {numero_f}".strip(), bairro_final,
             f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
-        geo_f = geocodificar(end_f, str(numero_f)) if numero_f else None
+        geo_f = geocodificar(end_f, str(numero_f), rua_final, cidade) if numero_f else None
         q_f = quote(end_f)
         info = {"numero": str(numero_f or ""), "codigo": codigo_f,
                 "endereco": end_f, "geo": geo_f,
@@ -770,10 +818,11 @@ def api_viabilidade():
             fv["distancia_m"] = resultado["distancia_caminho_m"]
             fv["distancia_confirmada"] = bool(resultado.get("distancia_caminho_confirmada"))
             fv["distancia_tipo"] = "confirmada" if fv["distancia_confirmada"] else "estimada"
-        elif geo and fv.get("geo") and (geo["lat"], geo["lon"]) != (fv["geo"]["lat"], fv["geo"]["lon"]):
+        elif geo and fv.get("geo") and geo["preciso"] and fv["geo"]["preciso"] and \
+                (geo["lat"], geo["lon"]) != (fv["geo"]["lat"], fv["geo"]["lon"]):
             fv["distancia_m"] = haversine_m(geo, fv["geo"])
-            fv["distancia_confirmada"] = bool(geo["preciso"] and fv["geo"]["preciso"])
-            fv["distancia_tipo"] = "confirmada" if fv["distancia_confirmada"] else "estimada"
+            fv["distancia_confirmada"] = True
+            fv["distancia_tipo"] = "confirmada"
         else:
             fv["distancia_m"] = None
             fv["distancia_confirmada"] = False
@@ -802,6 +851,23 @@ def api_viabilidade():
     else:
         resultado["mapa_rota_url"] = ""
         resultado["fachada_destino"] = ""
+
+    # TRAVA DURA 150m (Diego): qualquer indicação/caminho fora da regra
+    # é anulado aqui, não importa o caminho do código que o gerou.
+    if not resultado["numero_na_lista"]:
+        if not (resultado.get("distancia_confirmada")
+                and resultado.get("distancia_m") is not None
+                and resultado["distancia_m"] <= 150
+                and resultado.get("pode_proximidade")):
+            resultado["fachada_indicada"] = ""
+            resultado["caminho_liberado"] = False
+            resultado["rota_caminho"] = []
+            resultado["mapa_rota_url"] = ""
+        if resultado.get("distancia_confirmada") and \
+                (resultado.get("distancia_m") or 0) > 150:
+            resultado["motivo_bloqueio"] = (
+                f"Distância real confirmada de {resultado['distancia_m']}m, "
+                "acima de 150m: BLOQUEADO, não jogar venda.")
 
     deu = bool(resultado["numero_na_lista"])
     if request.args.get("origem") == "site":
@@ -1032,14 +1098,12 @@ function mostrarMapa(d){
   // 2) Sem via: plano B pro vendedor — fachada viável mais perto + CDOE + cálculo
   if (MODO_VENDEDOR && !d.numero_na_lista && fv.numero) {
     let dist = '';
-    if (fv.distancia_m != null) {
-      dist = '<p>Cálculo fachada com via → fachada do cliente: <strong>' + esc(fv.distancia_m) + 'm</strong> ' +
-        (fv.distancia_confirmada
-          ? (fv.dentro_150m ? '✅ distância real confirmada, dentro dos 150m — pode jogar nessa fachada.'
-                             : '❌ distância real confirmada, acima de 150m — não jogar venda.')
-          : '(estimada pelo geolocalizador, sem número exato dos dois lados — confira no mapa; só libera com distância real confirmada até 150m)') + '</p>';
+    if (fv.distancia_m != null && fv.distancia_confirmada) {
+      dist = '<p style="font-size:1.15rem">' + (fv.dentro_150m
+          ? '✅ <strong>PODE JOGAR</strong> — ' + esc(fv.distancia_m) + 'm reais da casa (até 150m).'
+          : '❌ <strong>BLOQUEADO</strong> — ' + esc(fv.distancia_m) + 'm reais da casa, acima de 150m. Não jogar venda.') + '</p>';
     } else {
-      dist = '<p>Cálculo fachada com via → fachada do cliente: <strong>distância ainda não confirmada</strong> pelo geolocalizador' +
+      dist = '<p style="font-size:1.15rem">⚠️ <strong>NÃO LIBERADO</strong> — distância real ainda não confirmada pelo geolocalizador' +
         (fv.diferenca_numero != null ? ' (' + esc(fv.diferenca_numero) + ' números de diferença)' : '') +
         '. Confira no mapa/foto; só libera com distância real confirmada até 150m.</p>';
     }
@@ -1108,8 +1172,8 @@ function mostrarCdoe(d, numero){
     h += '<p>📍 <strong>' + (perto.atende_numero ? 'CDOE que atende o seu número' : (d.numero_na_lista ? 'CDOE da sua rua (seu número confirmado no DFV)' : 'CDOE mais próxima da sua casa')) +
       ': ' + esc(perto.codigo) + '</strong>';
     if (perto.numero_mais_proximo) h += '<br>Fachada mais perto de você: <strong>nº ' + esc(perto.numero_mais_proximo) + '</strong>';
-    if (perto.distancia_m != null) h += ' — ' + esc(perto.distancia_m) + 'm pelo geolocalizador' +
-      (perto.distancia_confirmada ? ' (confirmada)' : ' (estimada, confira no mapa)');
+    if (perto.distancia_m != null && perto.distancia_confirmada) h += ' — ' + esc(perto.distancia_m) + 'm reais confirmados' +
+      (perto.distancia_m <= 150 ? ' ✅ dentro dos 150m' : ' ❌ acima de 150m, bloqueado');
     else if (perto.diferenca_numero != null && !perto.atende_numero) h += ' — ' + esc(perto.diferenca_numero) + ' números de diferença do seu';
     h += '</p>';
   }
@@ -1119,16 +1183,16 @@ function mostrarCdoe(d, numero){
     h += '<p><strong>Numerações com viabilidade nessa rua</strong> (mais perto do seu número primeiro):</p><p>' +
       ordenados.slice(0, 40).map(n => {
         const v = parseInt(n, 10) || 0;
-        const cls = String(v) === String(numero) ? 'chip exato' : (Math.abs(v-alvo) <= 150 ? 'chip perto' : 'chip');
+        const cls = String(v) === String(numero) ? 'chip exato' : 'chip';
         return '<span class="' + cls + '">' + esc(n) + '</span>';
       }).join('') +
       (ordenados.length > 40 ? '<br>…e mais ' + (ordenados.length - 40) + ' números com via nessa rua.' : '') +
-      '<br><small>Verde = seu número · borda amarela = até 150 números do seu (distância real até 150m precisa confirmar no mapa).</small></p>';
+      '<br><small>Verde = seu número. Número perto no papel não é metro: só joga com distância real confirmada até 150m no plano B acima.</small></p>';
   }
   if (rotas.length > 1) {
     h += rotas.slice(0, 5).map(c => '<div class="cdoe"><strong>' + esc(c.codigo) + '</strong>' +
       (c.numero_mais_proximo ? ' — fachada mais perto: nº ' + esc(c.numero_mais_proximo) : '') +
-      (c.distancia_m != null ? ' · ' + esc(c.distancia_m) + 'm' + (c.distancia_confirmada ? ' confirmado' : ' estimado') : '') +
+      (c.distancia_m != null && c.distancia_confirmada ? ' · ' + esc(c.distancia_m) + 'm reais' + (c.distancia_m <= 150 ? ' ✅' : ' ❌ bloqueado') : '') +
       (c.total_numeros ? ' · ' + esc(c.total_numeros) + ' número(s) com via' : '') + '</div>').join('');
   }
   box.innerHTML = h;
