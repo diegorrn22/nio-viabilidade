@@ -153,6 +153,7 @@ def geocodificar(consulta, numero=""):
             hn = str((d[0].get("address") or {}).get("house_number", ""))
             out = {"lat": float(d[0]["lat"]), "lon": float(d[0]["lon"]),
                    "preciso": bool(numero and hn == str(numero)),
+                   "numero_base": hn,
                    "consulta": consulta}
     except Exception:
         out = None
@@ -264,11 +265,73 @@ def indice_ruas(cep, uf, cidade):
     return idx
 
 
+def _num_int(n):
+    m = re.match(r"(\d+)", str(n or ""))
+    return int(m.group(1)) if m else None
+
+
+def _ordenar_numeros(numeros):
+    return sorted(dict.fromkeys(numeros),
+                  key=lambda n: (_num_int(n) is None, _num_int(n) or 0, str(n)))
+
+
+def _numeros_de_rota(codigo, rua_idx, uf, cidade_norm, cookies, token):
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
+    s.cookies.update(cookies)
+    data = {"csrfmiddlewaretoken": token, "codigo": codigo,
+            "uf": uf, "cidade": cidade_norm}
+    if rua_idx:
+        data["rua_idx"] = rua_idx
+    try:
+        r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=25)
+    except requests.RequestException:
+        return []
+    t = html.unescape(r.text)
+    marcado = re.sub(r'<span[^>]*line-through[^>]*>([\s\S]*?)</span>', r"~~\1~~", t)
+    txt = _texto_pagina(marcado)
+    m = re.search(r"Números Disponíveis[^:]*:\s*(.+?)(?:Nova consulta|$)", txt)
+    if not m:
+        return []
+    return _ordenar_numeros(
+        [n.strip() for n in m.group(1).split(",")
+         if n.strip() and not n.strip().startswith("~~")])
+
+
+def detalhe_por_codigos(codigos, uf, cidade, rua):
+    """CEP normal: números livres de cada CDOE que atende essa rua."""
+    if not (codigos and uf and cidade and rua):
+        return []
+    sessao, token = _sessao_cdoe()
+    cookies = sessao.cookies.get_dict()
+    cidade_norm = norm(cidade)
+    alvo = norm(rua)
+
+    def trabalho(codigo):
+        s = requests.Session()
+        s.headers.update({"User-Agent": "Mozilla/5.0 (NIO Fibra viabilidade)"})
+        s.cookies.update(cookies)
+        achadas = _ruas_do_codigo(s, token, codigo, uf, cidade_norm)
+        for a in achadas:
+            if norm(a["rua"]) == alvo or alvo in norm(a["rua"]):
+                nums = _numeros_de_rota(codigo, a["rua_idx"], uf,
+                                        cidade_norm, cookies, token)
+                return {"codigo": codigo, "numeros": nums} if nums else None
+        return None
+
+    detalhe = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for item in ex.map(trabalho, codigos[:20]):
+            if item:
+                detalhe.append(item)
+    return detalhe
+
+
 def numeros_da_rua(idx, rua):
-    """Números livres da rua escolhida, consultando as rotas dela no CDOE."""
+    """Números livres da rua escolhida, por CDOE, consultando as rotas dela."""
     entrada = idx["ruas"].get(norm(rua))
     if not entrada:
-        return [], []
+        return [], [], []
     sessao, token = _sessao_cdoe()
     cookies = sessao.cookies.get_dict()
     cidade_norm = norm(idx["cidade"])
@@ -284,22 +347,26 @@ def numeros_da_rua(idx, rua):
         try:
             r = s.post(CDOE_URL, data=data, headers={"Referer": CDOE_URL}, timeout=25)
         except requests.RequestException:
-            return []
+            return rota["codigo"], []
         t = html.unescape(r.text)
         marcado = re.sub(r'<span[^>]*line-through[^>]*>([\s\S]*?)</span>', r"~~\1~~", t)
         txt = _texto_pagina(marcado)
         m = re.search(r"Números Disponíveis[^:]*:\s*(.+?)(?:Nova consulta|$)", txt)
         if not m:
-            return []
-        return [n.strip() for n in m.group(1).split(",") if n.strip()]
+            return rota["codigo"], []
+        return rota["codigo"], [n.strip() for n in m.group(1).split(",") if n.strip()]
 
     rotas = entrada["rotas"][:60]
-    numeros = []
+    detalhe = []
     with ThreadPoolExecutor(max_workers=8) as ex:
-        for lista in ex.map(trabalho, rotas):
-            numeros.extend(lista)
-    livres = [n for n in dict.fromkeys(numeros) if not n.startswith("~~")]
-    return livres, [r["codigo"] for r in rotas]
+        for codigo, lista in ex.map(trabalho, rotas):
+            livres_rota = _ordenar_numeros(
+                [n for n in lista if not n.startswith("~~")])
+            if livres_rota:
+                detalhe.append({"codigo": codigo, "numeros": livres_rota})
+    livres = _ordenar_numeros(
+        [n for d in detalhe for n in d["numeros"]])
+    return livres, [d["codigo"] for d in detalhe], detalhe
 
 
 @app.after_request
@@ -385,6 +452,7 @@ def api_viabilidade():
     resultado["rua"] = rua_final
     resultado["numero_na_lista"] = bool(numero) and any(
         n.split()[0].strip(",") == numero for n in resultado.get("numeros", []))
+    rotas_detalhe = []
     if cep_unico and rua_final and cidade and uf:
         # CEP único: confirma pela rua no índice DFV/CDOE da cidade.
         try:
@@ -392,7 +460,7 @@ def api_viabilidade():
             entrada = idx["ruas"].get(norm(rua_final))
             resultado["ruas_completo"] = idx["completo"]
             if entrada:
-                livres, codigos_rua = numeros_da_rua(idx, rua_final)
+                livres, codigos_rua, rotas_detalhe = numeros_da_rua(idx, rua_final)
                 if livres:
                     resultado["endereco"] = entrada["rua"].upper()
                     resultado["bairro_cidade"] = f"{entrada['bairro']} | {cidade}/{uf}"
@@ -444,6 +512,76 @@ def api_viabilidade():
     else:
         resultado["streetview_embed"] = ""
         resultado["streetview_url"] = resultado["mapa_url"]
+
+    # CDOE(s) da rua sinalizadas + numerações com via + mais próxima da casa.
+    # Simples pro cliente e pro vendedor: qual CDOE atende a rua, quais
+    # números têm via e qual fachada está mais perto do número do cliente
+    # (geolocalizador/Google Maps; distância só "confirmada" com número
+    # exato na base dos dois lados — estimativa nunca libera venda).
+    numeros_via = _ordenar_numeros(resultado.get("numeros", [])) if not cep_unico else []
+    resultado["numeros_via"] = numeros_via
+    if not rotas_detalhe and not cep_unico and resultado.get("cdoes"):
+        try:
+            rotas_detalhe = detalhe_por_codigos(
+                resultado["cdoes"], uf, cidade, rua_final)
+        except requests.RequestException:
+            rotas_detalhe = []
+    if not rotas_detalhe and not cep_unico and resultado.get("cdoes"):
+        codigos = resultado["cdoes"]
+        rotas_detalhe = [{"codigo": c,
+                          "numeros": numeros_via if len(codigos) == 1 else []}
+                         for c in codigos]
+    alvo_num = int(numero) if numero else None
+    cdoes_rua = []
+    for rota in rotas_detalhe:
+        nums = _ordenar_numeros(rota.get("numeros", []))
+        prox = None
+        if nums and alvo_num is not None:
+            prox = min(nums, key=lambda n: (
+                abs((_num_int(n) or 10 ** 9) - alvo_num),
+                0 if (_num_int(n) or 0) % 2 == alvo_num % 2 else 1))
+        elif nums:
+            prox = nums[0]
+        cdoes_rua.append({
+            "codigo": rota["codigo"],
+            "numeros": nums,
+            "total_numeros": len(nums),
+            "numero_mais_proximo": prox or "",
+            "diferenca_numero": (abs(_num_int(prox) - alvo_num)
+                                 if prox and alvo_num is not None
+                                 and _num_int(prox) is not None else None),
+            "distancia_m": None,
+            "distancia_confirmada": False,
+            "atende_numero": bool(numero) and any(
+                n.split()[0].strip(",") == numero for n in nums),
+        })
+    # Distância pelo geolocalizador nas CDOEs candidatas mais perto pelo número
+    if geo and alvo_num is not None and not resultado["numero_na_lista"]:
+        candidatas = sorted(
+            [c for c in cdoes_rua if c["numero_mais_proximo"]],
+            key=lambda c: (c["diferenca_numero"] is None,
+                           c["diferenca_numero"] or 0))[:5]
+        for c in candidatas:
+            num_c = str(_num_int(c["numero_mais_proximo"]) or "")
+            if not num_c or num_c == numero:
+                continue
+            busca_c = ", ".join(x for x in [
+                f"{rua_final} {num_c}".strip(), bairro_final,
+                f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
+            geo_c = geocodificar(busca_c, num_c)
+            if geo_c and (geo_c["lat"], geo_c["lon"]) != (geo["lat"], geo["lon"]):
+                c["distancia_m"] = haversine_m(geo, geo_c)
+                c["distancia_confirmada"] = bool(geo["preciso"] and geo_c["preciso"])
+    cdoes_rua.sort(key=lambda c: (
+        not c["atende_numero"],
+        c["distancia_m"] if c["distancia_confirmada"] and c["distancia_m"] is not None
+        else 10 ** 9,
+        c["diferenca_numero"] if c["diferenca_numero"] is not None else 10 ** 9,
+        c["codigo"]))
+    resultado["cdoes_rua"] = cdoes_rua
+    resultado["cdoe_mais_proxima"] = cdoes_rua[0] if cdoes_rua else {}
+    resultado["tem_cdoe_rua"] = any(
+        c["codigo"].startswith("CDOE") for c in cdoes_rua)
 
     # Fachada indicada: trava CDOI + 150m com distância confirmada
     resultado["fachada_indicada"] = ""
@@ -502,6 +640,23 @@ def api_viabilidade():
                         "Fachada candidata até 150 pelo número, mas distância real não "
                         "confirmada pelo geolocalizador: confira no mapa/foto da fachada "
                         "antes de jogar. Sem confirmação, não abre automaticamente.")
+
+    # Mapa com os dois pontos: casa do cliente -> fachada mais próxima
+    cand_final = resultado.get("fachada_indicada") or resultado.get("fachada_candidata")
+    if cand_final and numero and str(_num_int(cand_final)) != numero and rua_final:
+        destino = ", ".join(x for x in [
+            f"{rua_final} {_num_int(cand_final)}".strip(), bairro_final,
+            f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
+        resultado["mapa_embed"] = (
+            "https://maps.google.com/maps?saddr=" + quote(endereco_busca) +
+            "&daddr=" + quote(destino) + "&z=18&output=embed")
+        resultado["mapa_rota_url"] = (
+            "https://www.google.com/maps/dir/?api=1&origin=" + quote(endereco_busca) +
+            "&destination=" + quote(destino) + "&travelmode=walking")
+        resultado["fachada_destino"] = destino
+    else:
+        resultado["mapa_rota_url"] = ""
+        resultado["fachada_destino"] = ""
 
     deu = bool(resultado["numero_na_lista"])
     if request.args.get("origem") == "site":
@@ -600,6 +755,10 @@ button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-
 .plano{background:#123a6e;border-radius:12px;padding:12px;margin:8px 0}
 iframe.mapa{width:100%;height:260px;border:0;border-radius:12px;margin-top:10px;background:#123a6e}
 a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px;border-radius:12px;font-weight:800;text-decoration:none;margin:10px 0}
+#cdoeBox{margin-top:16px;padding:14px;border-radius:12px;background:#123a6e;display:none}
+.chip{display:inline-block;background:#0b2a52;border:2px solid #3d6ea5;border-radius:999px;padding:4px 10px;margin:3px;font-weight:700}
+.chip.perto{border-color:#ffb020}.chip.exato{background:#0a5c2e;border-color:#25d366}
+.cdoe{border-top:1px solid #3d6ea5;padding:8px 0}.cdoe:first-of-type{border-top:0}
 </style></head><body><div class="card">
 <h1>Infinity</h1><p>NIO Fibra</p>
 <div class="plano">600 mega — R$ 110/mês</div>
@@ -622,6 +781,7 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 <div id="endereco"></div>
 <button onclick="consultar()">Consultar viabilidade</button>
 <div id="resultado"></div>
+<div id="cdoeBox"></div>
 <div id="mapaBox"></div>
 <div id="fechar" style="display:none">
 <label>Seu nome</label><input id="nome" placeholder="Nome completo">
@@ -694,17 +854,58 @@ async function carregarRuas(cep){
 function ruaAtual(){ return $('rua').value.trim() || dadosEndereco.logradouro || ''; }
 function mostrarMapa(d){
   let h = '';
-  if (d.mapa_embed) h += '<p><strong>Mapa do endereço</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.mapa_embed) + '"></iframe>';
+  if (d.mapa_embed) h += '<p><strong>' + (d.mapa_rota_url ? 'Mapa: sua casa → fachada mais próxima' : 'Mapa do endereço') + '</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.mapa_embed) + '"></iframe>';
+  if (d.mapa_rota_url) h += '<a class="btn" target="_blank" href="' + esc(d.mapa_rota_url) + '">Ver distância no Google Maps</a>';
   if (d.streetview_embed) h += '<p><strong>Foto da fachada (Street View, quando disponível — confira o número)</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.streetview_embed) + '"></iframe>';
   h += '<a class="btn" target="_blank" href="' + esc(d.streetview_url || d.mapa_url) + '">Abrir fachada no Google Maps</a>';
   $('mapaBox').innerHTML = h;
+}
+function mostrarCdoe(d, numero){
+  const box = $('cdoeBox');
+  const rotas = d.cdoes_rua || [];
+  const nums = d.numeros_via || [];
+  if (!rotas.length && !nums.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  const alvo = parseInt(numero || '0', 10);
+  const perto = d.cdoe_mais_proxima || {};
+  let h = '';
+  if (d.tem_cdoe_rua) h += '<p style="margin-top:0"><strong>✅ Tem CDOE na sua rua</strong> — ' + rotas.length + ' CDOE(s) atendem essa rua.</p>';
+  else if (rotas.length) h += '<p style="margin-top:0"><strong>CDOI/condomínio nessa rua</strong> — só abre se atender o próprio condomínio.</p>';
+  if (perto.codigo) {
+    h += '<p>📍 <strong>' + (perto.atende_numero ? 'CDOE que atende o seu número' : (d.numero_na_lista ? 'CDOE da sua rua (seu número confirmado no DFV)' : 'CDOE mais próxima da sua casa')) +
+      ': ' + esc(perto.codigo) + '</strong>';
+    if (perto.numero_mais_proximo) h += '<br>Fachada mais perto de você: <strong>nº ' + esc(perto.numero_mais_proximo) + '</strong>';
+    if (perto.distancia_m != null) h += ' — ' + esc(perto.distancia_m) + 'm pelo geolocalizador' +
+      (perto.distancia_confirmada ? ' (confirmada)' : ' (estimada, confira no mapa)');
+    else if (perto.diferenca_numero != null && !perto.atende_numero) h += ' — ' + esc(perto.diferenca_numero) + ' números de diferença do seu';
+    h += '</p>';
+  }
+  if (nums.length) {
+    const ordenados = nums.slice().sort((a,b) =>
+      Math.abs((parseInt(a,10)||0)-alvo) - Math.abs((parseInt(b,10)||0)-alvo));
+    h += '<p><strong>Numerações com viabilidade nessa rua</strong> (mais perto do seu número primeiro):</p><p>' +
+      ordenados.slice(0, 40).map(n => {
+        const v = parseInt(n, 10) || 0;
+        const cls = String(v) === String(numero) ? 'chip exato' : (Math.abs(v-alvo) <= 150 ? 'chip perto' : 'chip');
+        return '<span class="' + cls + '">' + esc(n) + '</span>';
+      }).join('') +
+      (ordenados.length > 40 ? '<br>…e mais ' + (ordenados.length - 40) + ' números com via nessa rua.' : '') +
+      '<br><small>Verde = seu número · borda amarela = até 150 números do seu (distância real até 150m precisa confirmar no mapa).</small></p>';
+  }
+  if (rotas.length > 1) {
+    h += rotas.slice(0, 5).map(c => '<div class="cdoe"><strong>' + esc(c.codigo) + '</strong>' +
+      (c.numero_mais_proximo ? ' — fachada mais perto: nº ' + esc(c.numero_mais_proximo) : '') +
+      (c.distancia_m != null ? ' · ' + esc(c.distancia_m) + 'm' + (c.distancia_confirmada ? ' confirmado' : ' estimado') : '') +
+      (c.total_numeros ? ' · ' + esc(c.total_numeros) + ' número(s) com via' : '') + '</div>').join('');
+  }
+  box.innerHTML = h;
+  box.style.display = 'block';
 }
 async function consultar() {
   const cep = $('cep').value.replace(/\\D/g,'');
   const numero = ($('numero').value.match(/\\d+/)||[''])[0];
   const box = $('resultado');
   box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando DFV + mapa…';
-  $('mapaBox').innerHTML = '';
+  $('mapaBox').innerHTML = ''; $('cdoeBox').style.display = 'none';
   const qs = '/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero +
     '&rua=' + encodeURIComponent(ruaAtual()) +
     '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) +
@@ -713,6 +914,7 @@ async function consultar() {
   const r = await fetch(qs);
   const d = await r.json();
   ultimoResultado = d;
+  mostrarCdoe(d, numero);
   mostrarMapa(d);
   const deuVia = d.ok && d.numero_na_lista;
   fachadaIndicada = d.fachada_indicada || ''; cdoesRota = d.cdoes || [];
