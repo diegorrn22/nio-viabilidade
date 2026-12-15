@@ -15,7 +15,8 @@ Deploy: gunicorn app:app (Render, mesmo link).
 import html
 import math
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json, os
 import re
 import time
 import unicodedata
@@ -36,6 +37,16 @@ LEADS = []
 GEO_CACHE = {}
 RUAS_CACHE = {}
 RUAS_LOCK = threading.Lock()
+VIACEP_CACHE = {}
+DFV_CACHE = {}
+RUAS_DISCO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ruas_cache.json")
+try:
+    with open(RUAS_DISCO, encoding="utf-8") as f:
+        for _cep, _idx in json.load(f).items():
+            if _idx.get("completo"):
+                RUAS_CACHE[_cep] = _idx
+except Exception:
+    pass
 
 
 def canal_de(fonte):
@@ -111,12 +122,16 @@ def consultar_dfv(cep: str) -> dict:
 
 
 def viacep_cep(cep):
+    if cep in VIACEP_CACHE:
+        return VIACEP_CACHE[cep]
     try:
         r = requests.get(f"https://viacep.com.br/ws/{cep}/json/", timeout=10)
         d = r.json()
-        return d if isinstance(d, dict) and not d.get("erro") else {}
+        out = d if isinstance(d, dict) and not d.get("erro") else {}
     except Exception:
-        return {}
+        out = {}
+    VIACEP_CACHE[cep] = out
+    return out
 
 
 def viacep_rua(uf, cidade, rua):
@@ -225,8 +240,9 @@ def _varrer_ruas(cep, uf, cidade, codigos):
         s.cookies.update(cookies)
         return _ruas_do_codigo(s, token, codigo, uf, cidade_norm)
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        for achadas in ex.map(trabalho, codigos):
+    with ThreadPoolExecutor(max_workers=48) as ex:
+        for fut in as_completed([ex.submit(trabalho, c) for c in codigos]):
+            achadas = fut.result()
             with RUAS_LOCK:
                 idx["processados"] += 1
                 for a in achadas:
@@ -240,6 +256,11 @@ def _varrer_ruas(cep, uf, cidade, codigos):
     with RUAS_LOCK:
         idx["completo"] = True
         idx["atualizado"] = int(time.time())
+        try:
+            with open(RUAS_DISCO, "w", encoding="utf-8") as f:
+                json.dump({c: i for c, i in RUAS_CACHE.items() if i.get("completo")}, f)
+        except Exception:
+            pass
 
 
 def indice_ruas(cep, uf, cidade):
@@ -320,7 +341,7 @@ def detalhe_por_codigos(codigos, uf, cidade, rua):
         return None
 
     detalhe = []
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
         for item in ex.map(trabalho, codigos[:20]):
             if item:
                 detalhe.append(item)
@@ -358,7 +379,7 @@ def numeros_da_rua(idx, rua):
 
     rotas = entrada["rotas"][:60]
     detalhe = []
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
         for codigo, lista in ex.map(trabalho, rotas):
             livres_rota = _ordenar_numeros(
                 [n for n in lista if not n.startswith("~~")])
@@ -927,8 +948,8 @@ async function carregarRuas(cep){
       ? 'Lista completa do DFV: ' + d.ruas.length + ' ruas com viabilidade em ' + esc(d.cidade) + '/' + esc(d.uf) + '. Se a sua não está na lista, ela não consta com fachada.'
       : 'Buscando ruas com viabilidade no DFV… ' + d.ruas.length + ' encontradas (' +
         d.processados + '/' + d.total_codigos + ' rotas). Pode escolher assim que a sua aparecer.') + '</p>';
-    if (!d.completo) ruasTimer = setTimeout(() => carregarRuas(cep), 4000);
-  } catch (_) { ruasTimer = setTimeout(() => carregarRuas(cep), 6000); }
+    if (!d.completo) ruasTimer = setTimeout(() => carregarRuas(cep), 1000);
+  } catch (_) { ruasTimer = setTimeout(() => carregarRuas(cep), 2000); }
 }
 function ruaAtual(){ return $('rua').value.trim() || dadosEndereco.logradouro || ''; }
 let mapaLeaflet = null;
