@@ -895,29 +895,61 @@ def api_evento():
     tipo = request.args.get("tipo", "")[:40]
     fonte = (request.args.get("fonte", "") or request.args.get("detalhe", ""))[:20]
     canal = canal_de(fonte)
+    agora = int(time.time())
+    novo = None
+    existente = None
+    if tipo in ("clique_whatsapp", "clique_lead"):
+        novo = {"t": agora, "tipo": tipo,
+                "nome": request.args.get("nome", "").strip()[:80],
+                "telefone": request.args.get("telefone", "").strip()[:30],
+                "plano": request.args.get("plano", "").strip()[:100],
+                "cep": request.args.get("cep", "").strip()[:12],
+                "cidade": request.args.get("cidade", "").strip()[:80],
+                "endereco": request.args.get("endereco", "").strip()[:160],
+                "fonte": fonte, "canal": canal}
+        tel = re.sub(r"\D", "", novo["telefone"])
+        if len(tel) >= 10:
+            for lead in reversed(LEADS):
+                if (re.sub(r"\D", "", lead.get("telefone", "")) == tel
+                        and lead.get("cep") == novo["cep"]
+                        and lead.get("canal", "cliente") == canal
+                        and agora - lead["t"] < 3600):
+                    existente = lead
+                    break
+        else:
+            # Clique no WhatsApp sem telefone digitado ainda conta como
+            # contato (o número aparece no WhatsApp do Diego), mas não
+            # vira lead incompleto no painel.
+            novo = None
+    # A captura verde registra/atualiza o lead assim que o telefone fica
+    # válido; atualização do mesmo lead não infla o contador.
     if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta",
                 "cep_completo", "clicou_consultar", "erro_consulta"):
         ua = (request.headers.get("User-Agent") or "").lower()
         if tipo == "visita" and any(b in ua for b in ("bot", "crawl", "headless", "spider")):
             return jsonify(ok=True, ignorado="bot")
-        registrar(tipo, (request.args.get("detalhe", "") or fonte)[:80], canal)
-    if tipo in ("clique_whatsapp", "clique_lead"):
-        novo = {"t": int(time.time()), "tipo": tipo,
-                "nome": request.args.get("nome", "")[:80],
-                "telefone": request.args.get("telefone", "")[:30],
-                "plano": request.args.get("plano", "")[:80],
-                "cep": request.args.get("cep", "")[:12],
-                "cidade": request.args.get("cidade", "")[:80],
-                "fonte": fonte, "canal": canal}
-        tel = re.sub(r"\D", "", novo["telefone"])
-        duplicado = tel and any(
-            re.sub(r"\D", "", l.get("telefone", "")) == tel
-            and l.get("cep") == novo["cep"] and l.get("canal", "cliente") == canal
-            and novo["t"] - l["t"] < 3600 for l in LEADS)
-        if not duplicado:
+        if not (tipo == "clique_lead" and existente is not None):
+            registrar(tipo, (request.args.get("detalhe", "") or fonte)[:80], canal)
+    if novo is not None:
+        if existente is None:
+            if tipo == "clique_whatsapp" and not novo["plano"].startswith("VERDE"):
+                novo["plano"] = "VERDE WhatsApp - " + novo["plano"]
             LEADS.append(novo)
             del LEADS[:-200]
-    return jsonify(ok=True)
+        else:
+            ja_clicou = existente.get("tipo") == "clique_whatsapp"
+            for campo in ("nome", "telefone", "cep", "cidade", "endereco", "fonte"):
+                if novo[campo]:
+                    existente[campo] = novo[campo]
+            if tipo == "clique_whatsapp":
+                existente["tipo"] = tipo
+                existente["plano"] = ("VERDE WhatsApp - " + novo["plano"]
+                                      if novo["plano"] and not novo["plano"].startswith("VERDE")
+                                      else novo["plano"] or existente.get("plano", ""))
+            elif not ja_clicou and novo["plano"]:
+                existente["plano"] = novo["plano"]
+            existente["t"] = agora
+    return jsonify(ok=True, lead_registrado=bool(novo))
 
 
 @app.route("/api/stats")
@@ -939,7 +971,8 @@ def api_stats():
         canal=canal, visitas=visitas, consultas=consultas,
         verdes=conta("consulta_verde"), vermelhas=conta("consulta_vermelha"),
         contatos_whatsapp=contatos, leads_total=len(leads),
-        verde_sem_clique=sum(1 for l in leads if str(l.get("plano", "")).startswith("VERDE")),
+        verde_sem_clique=sum(1 for l in leads
+                             if str(l.get("plano", "")).startswith("VERDE sem clique")),
         vermelho_lead=sum(1 for l in leads if str(l.get("plano", "")).startswith("VERMELHO")),
         taxa_consulta_pct=round(100 * consultas / visitas, 1) if visitas else 0,
         taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
@@ -996,6 +1029,21 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 .planoB{margin-top:16px;padding:16px;border-radius:14px;background:#3a2a06;border:3px solid #ffb020}
 .numerao{font-size:2rem;font-weight:900;line-height:1.1}
 iframe.mapa.grande{height:330px}
+.captura{margin-top:16px;padding:18px;border-radius:16px;background:#0a5c2e;border:3px solid #25d366;scroll-margin-top:12px}
+.captura h2{margin:0 0 4px;font-size:1.45rem}.captura p{margin:4px 0 10px}
+.captura input{font-size:1.08rem;padding:15px}
+.planos{display:grid;grid-template-columns:1fr;gap:8px;margin-top:6px}
+.plano-opcao{display:flex;align-items:center;gap:10px;background:#123a6e;border:2px solid #3d6ea5;border-radius:12px;padding:13px;margin:0;cursor:pointer;font-weight:700}
+.plano-opcao input{width:auto;margin:0;accent-color:#25d366;transform:scale(1.25)}
+.plano-opcao:has(input:checked){background:#0b2a52;border-color:#25d366;box-shadow:0 0 0 2px #25d366 inset}
+.plano-opcao small{display:block;font-weight:600;opacity:.9}
+.btn-whats{padding:20px 14px;font-size:1.28rem;background:#25d366;color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+.btn-chamar{background:#fff;color:#0a5c2e;padding:15px}
+.status-lead{min-height:1.35em;margin:10px 0 0;font-weight:800}
+.captura details{margin-top:14px}.captura summary{cursor:pointer;font-weight:700}
+#ctaVerde{display:none;position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;max-width:520px;margin:auto;padding:18px 14px;border-radius:16px;background:#25d366;color:#fff;font-size:1.18rem;box-shadow:0 8px 28px rgba(0,0,0,.5)}
+body.com-cta{padding-bottom:104px}
+@media(min-width:560px){.planos{grid-template-columns:1fr 1fr 1fr}.plano-opcao{align-items:flex-start}}
 </style></head><body><div class="card">
 <h1>Infinity</h1><p>NIO Fibra — parceiro oficial. Consulte em 10 segundos, sem compromisso: a consulta não gera cobrança.</p>
 <label>Seu CEP</label><input id="cep" inputmode="numeric" autocomplete="postal-code" placeholder="00000-000">
@@ -1017,32 +1065,42 @@ iframe.mapa.grande{height:330px}
 <div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
 <p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
 <div id="resultado"></div>
+<div id="fechar" class="captura" style="display:none">
+<h2>✅ Tem viabilidade na sua casa!</h2>
+<p>Escolha o plano e toque no botão verde. Instalação grátis e 1º pagamento só em 30 dias.</p>
+<label>Seu nome</label>
+<input id="nome" autocomplete="given-name" enterkeyhint="next" placeholder="Seu nome">
+<label>Seu WhatsApp</label>
+<input id="telefone" type="tel" inputmode="tel" autocomplete="tel" enterkeyhint="done" placeholder="(21) 99999-9999">
+<label>Plano que você quer</label>
+<div class="planos" id="planosNacionais">
+<label class="plano-opcao"><input type="radio" name="plano" value="600 mega — R$ 110/mês"><span>600 mega<small>R$ 110/mês</small></span></label>
+<label class="plano-opcao"><input type="radio" name="plano" value="800 mega — R$ 140/mês + chip de 15 GB GRÁTIS" checked><span>800 mega ⭐<small>R$ 140/mês + chip 15 GB grátis</small></span></label>
+<label class="plano-opcao"><input type="radio" name="plano" value="1 giga — R$ 170/mês + chip GRÁTIS"><span>1 giga<small>R$ 170/mês + chip grátis</small></span></label>
+</div>
+<div class="planos" id="planosSP" style="display:none">
+<label class="plano-opcao"><input type="radio" name="plano" value="São Paulo: 800 mega — R$ 70/mês + chip GRÁTIS"><span>800 mega ⭐<small>R$ 70/mês + chip grátis</small></span></label>
+<label class="plano-opcao"><input type="radio" name="plano" value="São Paulo: 1 giga — R$ 85/mês + chip GRÁTIS"><span>1 giga<small>R$ 85/mês + chip grátis</small></span></label>
+<label class="plano-opcao"><input type="radio" name="plano" value="São Paulo: 1 giga com rede mesh — R$ 130/mês + chip GRÁTIS"><span>1 giga mesh<small>R$ 130/mês + chip grátis</small></span></label>
+</div>
+<button type="button" class="btn-whats" onclick="enviar()">💬 Fechar pelo WhatsApp</button>
+<button type="button" class="btn-chamar" onclick="pedirLigacao()">Prefiro que me chamem</button>
+<p class="status-lead" id="statusLead" aria-live="polite"></p>
+<details>
+<summary>CPF e e-mail (opcional, pode deixar pra depois)</summary>
+<label>CPF</label><input id="cpf" inputmode="numeric" autocomplete="off" placeholder="000.000.000-00">
+<label>E-mail</label><input id="email" type="email" autocomplete="email" placeholder="voce@email.com">
+</details>
+</div>
 <div id="mapaBox"></div>
 <div id="cdoeBox"></div>
-<div id="fechar" style="display:none">
-<p><strong>Deu viabilidade!</strong> Deixa seu nome e WhatsApp que a gente te chama pra fechar — ou envia direto pelo botão abaixo.</p>
-<label>Seu nome</label><input id="nome" placeholder="Nome completo">
-<label>Seu WhatsApp</label><input id="telefone" inputmode="tel" placeholder="(21) 99999-9999" onchange="registrarLeadVerde()">
-<button type="button" onclick="registrarLeadVerde(true)" style="background:#25d366">Deixar meu WhatsApp pra me chamarem</button>
-<label>CPF</label><input id="cpf" inputmode="numeric" placeholder="000.000.000-00">
-<label>E-mail</label><input id="email" type="email" placeholder="voce@email.com">
-<label>Plano desejado</label>
-<select id="plano">
-<option>600 mega — R$ 110/mês</option>
-<option>800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</option>
-<option>1 giga — R$ 170/mês + chip GRÁTIS</option>
-<option>São Paulo: 800 mega — R$ 70/mês + chip GRÁTIS</option>
-<option>São Paulo: 1 giga — R$ 85/mês + chip GRÁTIS</option>
-<option>São Paulo: 1 giga com rede mesh — R$ 130/mês + chip GRÁTIS</option>
-</select>
-<button onclick="enviar()">Enviar e fechar pelo WhatsApp</button>
-</div>
 <div id="lead" style="display:none">
-<label>Seu nome</label><input id="nomeLead" placeholder="Nome">
-<label>Seu WhatsApp (avisamos quando chegar)</label><input id="telefoneLead" inputmode="tel" placeholder="(21) 99999-9999">
+<label>Seu nome</label><input id="nomeLead" autocomplete="given-name" placeholder="Nome">
+<label>Seu WhatsApp (avisamos quando chegar)</label><input id="telefoneLead" type="tel" inputmode="tel" autocomplete="tel" placeholder="(21) 99999-9999">
 <button onclick="enviarLead()">Me avisa quando chegar</button>
 </div>
 </div>
+<button type="button" id="ctaVerde" onclick="acaoCtaVerde()">💬 Tem viabilidade — fechar no WhatsApp</button>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 let dadosEndereco = {};
@@ -1245,6 +1303,7 @@ async function consultar() {
   const btn = $('btnConsultar'); btn.disabled = true; btn.textContent = 'Consultando…';
   box.className = ''; box.textContent = 'Consultando DFV + mapa da sua fachada…';
   $('mapaBox').innerHTML = ''; $('cdoeBox').style.display = 'none';
+  $('fechar').style.display = 'none'; $('lead').style.display = 'none'; esconderCtaVerde();
   const qs = '/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero +
     '&rua=' + encodeURIComponent(ruaAtual()) +
     '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) +
@@ -1276,14 +1335,14 @@ async function consultar() {
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + esc(d.endereco) +
       '<br>Número da fachada confirmado: <strong>' + esc(numero) + '</strong>' +
       ($('complemento').value ? '<br>Complemento confirmado na via: <strong>' + esc($('complemento').value) + '</strong>' : '') +
-      '<br>Confira sua casa no mapa/foto da fachada abaixo e preencha para fechar. Em instantes entraremos em contato para confirmar seus dados, o plano escolhido e o CPF.';
-    $('fechar').style.display = 'block'; $('lead').style.display = 'none';
+      '<br>Escolha o plano aqui embaixo e toque no botão verde do WhatsApp. O mapa e a foto da sua fachada estão logo abaixo da captura.';
+    mostrarCapturaVerde(d);
   } else if (MODO_VENDEDOR && d.ok && d.fachada_indicada && d.distancia_confirmada) {
     box.className = 'ok';
     box.innerHTML = '<strong>Número fora da fachada, mas tem fachada livre confirmada até 150m.</strong><br>' +
       'Fachada indicada pra jogar: <strong>' + esc(d.fachada_indicada) + '</strong> — distância confirmada: <strong>' + esc(d.distancia_m) + 'm</strong><br>' +
-      'CDO(s): ' + esc(cdoesRota.join(', ')) + '<br>Confira no mapa/foto e preencha a ficha abaixo.';
-    $('fechar').style.display = 'block'; $('lead').style.display = 'none';
+      'CDO(s): ' + esc(cdoesRota.join(', ')) + '<br>Capture nome/WhatsApp/plano aqui embaixo; mapa e foto da fachada logo abaixo.';
+    mostrarCapturaVerde(d);
   } else {
     box.className = 'nao';
     let extra = '';
@@ -1294,7 +1353,7 @@ async function consultar() {
       ? '<strong>CEP único: escolha sua rua na lista de ruas com viabilidade acima</strong> e consulte de novo com o número. Sem confirmar rua/número no DFV, não abre venda.'
       : '<strong>Sem viabilidade confirmada no seu número.</strong><br>Confira sua casa no mapa/foto da fachada abaixo, confirme rua/número/quadra/lote/complemento e deixe seu telefone que a gente confere e te avisa.')
       + extra;
-    $('fechar').style.display = 'none'; $('lead').style.display = 'block';
+    $('fechar').style.display = 'none'; $('lead').style.display = 'block'; esconderCtaVerde();
   }
 }
 function enderecoMsg(){
@@ -1302,33 +1361,143 @@ function enderecoMsg(){
     ' - ' + (dadosEndereco.bairro || '') + ', ' +
     (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '');
 }
-let leadVerdeRegistrado = '';
-function registrarLeadVerde(avisar) {
-  const tel = $('telefone').value.replace(/\\D/g,'');
-  if (tel.length < 10) { if (avisar) { $('telefone').focus(); alert('Coloca seu WhatsApp com DDD pra gente te chamar.'); } return; }
-  if (leadVerdeRegistrado === tel) { if (avisar) alert('Pronto! A gente te chama no WhatsApp.'); return; }
-  leadVerdeRegistrado = tel;
-  fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));
-  if (avisar) alert('Pronto! A gente te chama no WhatsApp pra fechar.');
+const WHATSAPP_NUMERO = '""" + WHATSAPP + """';
+let verdeAtivo = false;
+let leadVerdeAssinatura = '';
+let leadVerdeTimer = null;
+let observadorFechar = null;
+function cidadeAtual(){
+  if (dadosEndereco.localidade) return dadosEndereco.localidade + '/' + (dadosEndereco.uf || '');
+  const bc = String(ultimoResultado.bairro_cidade || '');
+  return (bc.includes('|') ? bc.split('|').pop() : bc).trim();
 }
-function enviar() {
-  registrarLeadVerde();
-  fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&fonte='+encodeURIComponent(FONTE));
-  const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
-    'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
-    '. Endereço: ' + enderecoMsg() + '. CEP: ' + $('cep').value + '. CPF: ' + $('cpf').value +
-    '. E-mail: ' + $('email').value + '. Plano desejado: ' + $('plano').value +
-    '. Pode fazer a consulta de aprovação para mim?' +
-    (MODO_VENDEDOR && fachadaIndicada ? ' Fachada indicada: ' + fachadaIndicada + '. CDO(s): ' + cdoesRota.join(', ') + '.' : '');
-  window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
+function ufAtual(){ return (cidadeAtual().split('/')[1] || dadosEndereco.uf || '').trim().toUpperCase(); }
+function planoAtual(){
+  const marcado = document.querySelector('input[name="plano"]:checked');
+  return marcado ? marcado.value : '800 mega — R$ 140/mês + chip de 15 GB GRÁTIS';
+}
+function telefoneDigitos(id){ return $(id).value.replace(/\\D/g,'').slice(0,11); }
+function telefoneValido(id){
+  const tel = telefoneDigitos(id);
+  return (tel.length === 10 || tel.length === 11) && parseInt(tel.slice(0,2),10) >= 11;
+}
+function formatarTelefone(campo){
+  const tel = campo.value.replace(/\\D/g,'').slice(0,11);
+  if (tel.length <= 2) campo.value = tel;
+  else if (tel.length <= 6) campo.value = '(' + tel.slice(0,2) + ') ' + tel.slice(2);
+  else if (tel.length <= 10) campo.value = '(' + tel.slice(0,2) + ') ' + tel.slice(2,6) + '-' + tel.slice(6);
+  else campo.value = '(' + tel.slice(0,2) + ') ' + tel.slice(2,7) + '-' + tel.slice(7);
+}
+function esconderCtaVerde(){
+  verdeAtivo = false;
+  $('ctaVerde').style.display = 'none';
+  document.body.classList.remove('com-cta');
+}
+function mostrarCapturaVerde(d){
+  const sp = ufAtual() === 'SP';
+  $('planosSP').style.display = sp ? 'grid' : 'none';
+  $('planosNacionais').style.display = sp ? 'none' : 'grid';
+  const atual = planoAtual();
+  if (sp && !atual.startsWith('São Paulo:')) document.querySelector('#planosSP input').checked = true;
+  if (!sp && atual.startsWith('São Paulo:')) document.querySelectorAll('#planosNacionais input')[1].checked = true;
+  $('fechar').style.display = 'block';
+  $('lead').style.display = 'none';
+  verdeAtivo = true;
+  if (!telefoneValido('telefone')) $('statusLead').textContent = '';
+  if ('IntersectionObserver' in window) {
+    if (observadorFechar) observadorFechar.disconnect();
+    observadorFechar = new IntersectionObserver(entradas => {
+      const visivel = entradas.some(e => e.isIntersecting);
+      $('ctaVerde').style.display = (verdeAtivo && !visivel) ? 'block' : 'none';
+      document.body.classList.toggle('com-cta', verdeAtivo && !visivel);
+    }, {threshold: 0.12});
+    observadorFechar.observe($('fechar'));
+  }
+  requestAnimationFrame(() => $('fechar').scrollIntoView({behavior:'smooth', block:'start'}));
+  if (telefoneValido('telefone')) registrarLeadVerde(false);
+}
+function acaoCtaVerde(){
+  if (telefoneValido('telefone')) { enviar(); return; }
+  $('fechar').scrollIntoView({behavior:'smooth', block:'start'});
+  setTimeout(() => ($('nome').value.trim() ? $('telefone') : $('nome')).focus(), 450);
+}
+function parametrosLead(tipo, plano){
+  return new URLSearchParams({
+    tipo: tipo, nome: $('nome').value.trim(), telefone: $('telefone').value,
+    plano: plano, cep: $('cep').value, cidade: cidadeAtual(),
+    endereco: enderecoMsg(), fonte: FONTE
+  }).toString();
+}
+async function registrarLeadVerde(avisar) {
+  if (!telefoneValido('telefone')) {
+    if (avisar) {
+      $('statusLead').textContent = 'Coloca seu WhatsApp com DDD pra gente te chamar.';
+      $('telefone').focus();
+    }
+    return false;
+  }
+  const assinatura = [$('nome').value.trim(), telefoneDigitos('telefone'), planoAtual(), $('cep').value].join('|');
+  if (assinatura === leadVerdeAssinatura) {
+    if (avisar) $('statusLead').textContent = '✓ Pronto! A gente te chama no WhatsApp pra fechar.';
+    return true;
+  }
+  leadVerdeAssinatura = assinatura;
+  try {
+    await fetch('/api/evento?' + parametrosLead('clique_lead', 'VERDE sem clique - ' + planoAtual()),
+      {keepalive: true});
+    $('statusLead').textContent = avisar
+      ? '✓ Pronto! A gente te chama no WhatsApp pra fechar.'
+      : '✓ WhatsApp recebido — já fica registrado pra te chamarmos.';
+    return true;
+  } catch (_) {
+    leadVerdeAssinatura = '';
+    if (avisar) $('statusLead').textContent = 'Não consegui registrar agora — toca no botão verde do WhatsApp.';
+    return false;
+  }
+}
+async function pedirLigacao(){
+  await registrarLeadVerde(true);
+}
+async function enviar() {
+  const janela = window.open('', '_blank');
+  const plano = planoAtual();
+  const registro = (async () => {
+    if (telefoneValido('telefone')) await registrarLeadVerde(false);
+    await fetch('/api/evento?' + parametrosLead('clique_whatsapp', plano), {keepalive: true});
+  })();
+  await Promise.race([registro, new Promise(r => setTimeout(r, 900))]);
+  let msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar o plano ' + plano + '.';
+  if ($('nome').value.trim()) msg += ' Meu nome é ' + $('nome').value.trim() + '.';
+  if ($('telefone').value.trim()) msg += ' Meu WhatsApp: ' + $('telefone').value + '.';
+  msg += ' Endereço: ' + enderecoMsg() + '. CEP: ' + $('cep').value + '.';
+  if ($('cpf').value.trim()) msg += ' CPF: ' + $('cpf').value + '.';
+  if ($('email').value.trim()) msg += ' E-mail: ' + $('email').value + '.';
+  msg += ' Pode fazer a consulta de aprovação para mim?';
+  if (MODO_VENDEDOR && fachadaIndicada) msg += ' Fachada indicada: ' + fachadaIndicada + '. CDO(s): ' + cdoesRota.join(', ') + '.';
+  const url = 'https://wa.me/' + WHATSAPP_NUMERO + '?text=' + encodeURIComponent(msg);
+  if (janela) janela.location.href = url; else window.location.href = url;
 }
 function enviarLead() {
-  fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeLead').value)+'&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));
+  const params = new URLSearchParams({
+    tipo:'clique_lead', nome:$('nomeLead').value.trim(), telefone:$('telefoneLead').value,
+    plano:'VERMELHO sem via - avisar quando chegar', cep:$('cep').value,
+    cidade:cidadeAtual(), endereco:enderecoMsg(), fonte:FONTE
+  });
+  fetch('/api/evento?' + params.toString(), {keepalive:true});
   const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade confirmada no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
     '. Endereço: ' + enderecoMsg() + '. CEP: ' + $('cep').value + '.';
-  window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
+  window.open('https://wa.me/' + WHATSAPP_NUMERO + '?text=' + encodeURIComponent(msg), '_blank');
 }
+function agendarRegistroVerde(){
+  clearTimeout(leadVerdeTimer);
+  leadVerdeTimer = setTimeout(() => { if (verdeAtivo) registrarLeadVerde(false); }, 600);
+}
+$('telefone').addEventListener('input', e => { formatarTelefone(e.target); agendarRegistroVerde(); });
+$('nome').addEventListener('input', agendarRegistroVerde);
+document.querySelectorAll('input[name="plano"]').forEach(campo =>
+  campo.addEventListener('change', agendarRegistroVerde));
+$('telefoneLead').addEventListener('input', e => formatarTelefone(e.target));
 </script></body></html>"""
 
 if __name__ == "__main__":
