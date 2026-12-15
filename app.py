@@ -732,6 +732,58 @@ def api_viabilidade():
                 "automaticamente. Só libera com distância real até 150m.")
     resultado["pontos_mapa"] = pontos
 
+    # Destaque fachada do cliente SEMPRE + plano B (fachada viável mais
+    # perto + CDOE + cálculo fachada-via -> cliente) quando sem via.
+    def _fachada_info(numero_f, codigo_f=""):
+        end_f = ", ".join(x for x in [
+            f"{rua_final} {numero_f}".strip(), bairro_final,
+            f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
+        geo_f = geocodificar(end_f, str(numero_f)) if numero_f else None
+        q_f = quote(end_f)
+        info = {"numero": str(numero_f or ""), "codigo": codigo_f,
+                "endereco": end_f, "geo": geo_f,
+                "mapa_embed": f"https://maps.google.com/maps?q={q_f}&z=19&output=embed",
+                "mapa_url": f"https://www.google.com/maps/search/?api=1&query={q_f}",
+                "streetview_embed": "", "streetview_url": ""}
+        if geo_f:
+            info["streetview_embed"] = (
+                f"https://maps.google.com/maps?q=&layer=c&cbll={geo_f['lat']},{geo_f['lon']}"
+                "&cbp=11,0,0,0,0&output=svembed")
+            info["streetview_url"] = (
+                f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={geo_f['lat']},{geo_f['lon']}")
+        else:
+            info["streetview_url"] = info["mapa_url"]
+        return info
+    resultado["fachada_cliente"] = _fachada_info(numero)
+    resultado["fachada_via"] = {}
+    if resultado["numero_na_lista"]:
+        fv = dict(resultado["fachada_cliente"])
+        fv["codigo"] = perto_codigo
+        fv["distancia_m"] = 0
+        fv["distancia_confirmada"] = True
+        fv["distancia_tipo"] = "confirmada"
+        resultado["fachada_via"] = fv
+    elif perto_codigo.startswith("CDOE") and perto_num and perto_num != numero:
+        fv = _fachada_info(perto_num, perto_codigo)
+        # Cálculo fachada com via -> fachada do cliente
+        if resultado.get("distancia_caminho_m") is not None:
+            fv["distancia_m"] = resultado["distancia_caminho_m"]
+            fv["distancia_confirmada"] = bool(resultado.get("distancia_caminho_confirmada"))
+            fv["distancia_tipo"] = "confirmada" if fv["distancia_confirmada"] else "estimada"
+        elif geo and fv.get("geo") and (geo["lat"], geo["lon"]) != (fv["geo"]["lat"], fv["geo"]["lon"]):
+            fv["distancia_m"] = haversine_m(geo, fv["geo"])
+            fv["distancia_confirmada"] = bool(geo["preciso"] and fv["geo"]["preciso"])
+            fv["distancia_tipo"] = "confirmada" if fv["distancia_confirmada"] else "estimada"
+        else:
+            fv["distancia_m"] = None
+            fv["distancia_confirmada"] = False
+            fv["distancia_tipo"] = "nao_confirmada"
+        fv["diferenca_numero"] = perto.get("diferenca_numero")
+        fv["dentro_150m"] = bool(fv["distancia_confirmada"]
+                                 and fv["distancia_m"] is not None
+                                 and fv["distancia_m"] <= 150)
+        resultado["fachada_via"] = fv
+
     # Google Maps: rota só quando caminho liberado (<=150m confirmado);
     # senão mapa do endereço da casa, sem trajeto longo.
     cand_final = resultado.get("fachada_indicada") or resultado.get("fachada_candidata")
@@ -858,6 +910,11 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 .ponto.atendido{background:#d32f2f}.ponto.cliente{background:#1565c0;width:34px!important;height:34px!important;line-height:32px}
 .ponto.cdoe{background:#ff7a00;width:34px!important;height:34px!important;line-height:32px}
 .ponto-trajeto{width:10px;height:10px;border-radius:50%;background:#d32f2f;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.5)}
+.destaque{margin-top:16px;padding:16px;border-radius:14px;background:#0a5c2e;border:3px solid #25d366}
+.destaque.semvia{background:#123a6e;border-color:#ffb020}
+.planoB{margin-top:16px;padding:16px;border-radius:14px;background:#3a2a06;border:3px solid #ffb020}
+.numerao{font-size:2rem;font-weight:900;line-height:1.1}
+iframe.mapa.grande{height:330px}
 </style></head><body><div class="card">
 <h1>Infinity</h1><p>NIO Fibra</p>
 <div class="plano">600 mega — R$ 110/mês</div>
@@ -880,8 +937,8 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 <div id="endereco"></div>
 <button onclick="consultar()">Consultar viabilidade</button>
 <div id="resultado"></div>
-<div id="cdoeBox"></div>
 <div id="mapaBox"></div>
+<div id="cdoeBox"></div>
 <div id="fechar" style="display:none">
 <label>Seu nome</label><input id="nome" placeholder="Nome completo">
 <label>Seu telefone / WhatsApp</label><input id="telefone" inputmode="tel" placeholder="(21) 99999-9999">
@@ -953,29 +1010,56 @@ async function carregarRuas(cep){
 }
 function ruaAtual(){ return $('rua').value.trim() || dadosEndereco.logradouro || ''; }
 let mapaLeaflet = null;
+function blocoFachada(titulo, f, classe){
+  if (!f || !f.numero) return '';
+  let h = '<div class="' + classe + '"><p style="margin-top:0"><strong>' + titulo + '</strong></p>' +
+    '<div class="numerao">nº ' + esc(f.numero) + '</div>' +
+    '<p>' + esc(f.endereco || '') + (f.codigo ? '<br>CDOE: <strong>' + esc(f.codigo) + '</strong>' : '') + '</p>';
+  if (f.mapa_embed) h += '<p><strong>Mapa da fachada</strong></p><iframe class="mapa grande" loading="lazy" src="' + esc(f.mapa_embed) + '"></iframe>';
+  if (f.streetview_embed) h += '<p><strong>Foto da fachada (Street View — confira o número)</strong></p><iframe class="mapa grande" loading="lazy" src="' + esc(f.streetview_embed) + '"></iframe>';
+  h += '<a class="btn" target="_blank" href="' + esc(f.streetview_url || f.mapa_url) + '">Abrir fachada no Google Maps</a></div>';
+  return h;
+}
 function mostrarMapa(d){
   let h = '';
-  const pontos = d.pontos_mapa || [];
-  const dc = d.distancia_caminho_m;
-  if (pontos.length) {
-    if (d.caminho_liberado) {
-      h += '<p><strong>Caminho da CDOE até sua casa — ' + esc(dc) + 'm ✅ dentro dos 150m</strong>' +
-        '<br><small>🔴 pontinhos vermelhos = caminho da CDOE até sua casa · 🟠 laranja = CDOE/fachada que atende sua rua · 🔵 azul = sua casa</small></p>';
-    } else if (d.numero_na_lista) {
-      h += '<p><strong>Sua casa confirmada no DFV</strong> — CDOE atende seu número.</p>';
-    } else if (dc != null && d.distancia_caminho_confirmada) {
-      h += '<p><strong>CDOE a ' + esc(dc) + 'm reais da sua casa — acima de 150m, sem caminho.</strong></p>';
+  const fc = d.fachada_cliente || {};
+  const fv = d.fachada_via || {};
+  // 1) Fachada do cliente SEMPRE em destaque (com via ou sem via)
+  h += blocoFachada(d.numero_na_lista
+      ? '✅ FACHADA DO CLIENTE — TEM VIABILIDADE NESSE NÚMERO'
+      : '📍 FACHADA DO CLIENTE — SEM VIABILIDADE NESSE NÚMERO',
+    fc, 'destaque' + (d.numero_na_lista ? '' : ' semvia'));
+  // 2) Sem via: plano B pro vendedor — fachada viável mais perto + CDOE + cálculo
+  if (MODO_VENDEDOR && !d.numero_na_lista && fv.numero) {
+    let dist = '';
+    if (fv.distancia_m != null) {
+      dist = '<p>Cálculo fachada com via → fachada do cliente: <strong>' + esc(fv.distancia_m) + 'm</strong> ' +
+        (fv.distancia_confirmada
+          ? (fv.dentro_150m ? '✅ distância real confirmada, dentro dos 150m — pode jogar nessa fachada.'
+                             : '❌ distância real confirmada, acima de 150m — não jogar venda.')
+          : '(estimada pelo geolocalizador, sem número exato dos dois lados — confira no mapa; só libera com distância real confirmada até 150m)') + '</p>';
     } else {
-      h += '<p><strong>Sem caminho:</strong> distância real CDOE→casa ainda não confirmada pelo geolocalizador. Só mostra o caminho com distância real até 150m.</p>';
+      dist = '<p>Cálculo fachada com via → fachada do cliente: <strong>distância ainda não confirmada</strong> pelo geolocalizador' +
+        (fv.diferenca_numero != null ? ' (' + esc(fv.diferenca_numero) + ' números de diferença)' : '') +
+        '. Confira no mapa/foto; só libera com distância real confirmada até 150m.</p>';
     }
-    h += '<div id="mapaCaminho"></div>';
+    h += '<div class="planoB"><p style="margin-top:0"><strong>🟠 PLANO B — FACHADA VIÁVEL MAIS PERTO DO CLIENTE</strong></p>' +
+      '<div class="numerao">nº ' + esc(fv.numero) + '</div>' +
+      '<p>CDOE que atende: <strong>' + esc(fv.codigo || '') + '</strong> · fachada com viabilidade: <strong>nº ' + esc(fv.numero) + '</strong><br>' +
+      esc(fv.endereco || '') + '</p>' + dist +
+      (fv.mapa_embed ? '<p><strong>Mapa da fachada com via</strong></p><iframe class="mapa grande" loading="lazy" src="' + esc(fv.mapa_embed) + '"></iframe>' : '') +
+      (fv.streetview_embed ? '<p><strong>Foto da fachada com via (Street View — confira o número)</strong></p><iframe class="mapa grande" loading="lazy" src="' + esc(fv.streetview_embed) + '"></iframe>' : '') +
+      '<a class="btn" target="_blank" href="' + esc(fv.streetview_url || fv.mapa_url) + '">Abrir fachada com via no Google Maps</a></div>';
   }
-  if (d.mapa_embed) h += '<p><strong>' + (d.mapa_rota_url ? 'Mapa: CDOE → sua casa' : 'Mapa do endereço') + '</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.mapa_embed) + '"></iframe>';
-  if (d.mapa_rota_url) h += '<a class="btn" target="_blank" href="' + esc(d.mapa_rota_url) + '">Ver distância no Google Maps</a>';
-  if (d.streetview_embed) h += '<p><strong>Foto da fachada (Street View, quando disponível — confira o número)</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.streetview_embed) + '"></iframe>';
-  h += '<a class="btn" target="_blank" href="' + esc(d.streetview_url || d.mapa_url) + '">Abrir fachada no Google Maps</a>';
+  // 3) Rota pontinhos SÓ com distância real confirmada <=150m
+  const pontos = d.pontos_mapa || [];
+  if (MODO_VENDEDOR && d.caminho_liberado && pontos.length > 1) {
+    h += '<p><strong>Caminho da CDOE até a casa do cliente — ' + esc(d.distancia_caminho_m) + 'm ✅ dentro dos 150m</strong>' +
+      '<br><small>🔴 pontinhos vermelhos = caminho da CDOE até a casa · 🟠 laranja = CDOE/fachada com via · 🔵 azul = casa do cliente</small></p><div id="mapaCaminho"></div>';
+    if (d.mapa_rota_url) h += '<a class="btn" target="_blank" href="' + esc(d.mapa_rota_url) + '">Ver distância no Google Maps</a>';
+  }
   $('mapaBox').innerHTML = h;
-  if (pontos.length && window.L && $('mapaCaminho')) {
+  if (MODO_VENDEDOR && d.caminho_liberado && pontos.length > 1 && window.L && $('mapaCaminho')) {
     if (mapaLeaflet) { mapaLeaflet.remove(); mapaLeaflet = null; }
     mapaLeaflet = L.map('mapaCaminho');
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
@@ -984,13 +1068,12 @@ function mostrarMapa(d){
     pontos.forEach(p => {
       const icone = L.divIcon({className: '', iconSize: [36, 36],
         html: '<div class="ponto ' + p.tipo + '" style="width:36px;height:36px">' + esc(p.numero) + '</div>'});
-      const rotulo = p.tipo === 'cliente' ? 'Sua casa: nº ' + p.numero
-        : 'CDOE' + (p.codigo ? ' ' + p.codigo : '') + ' — fachada nº ' + p.numero;
+      const rotulo = p.tipo === 'cliente' ? 'Casa do cliente: nº ' + p.numero
+        : 'CDOE' + (p.codigo ? ' ' + p.codigo : '') + ' — fachada com via nº ' + p.numero;
       L.marker([p.lat, p.lon], {icon: icone}).addTo(mapaLeaflet).bindPopup(rotulo);
       latlngs.push([p.lat, p.lon]);
     });
-    // Pontinhos vermelhos marcando o trajeto CDOE -> casa (só liberado <=150m)
-    if (d.caminho_liberado && (d.rota_caminho || []).length > 1) {
+    if ((d.rota_caminho || []).length > 1) {
       const rota = d.rota_caminho;
       L.polyline(rota, {color: '#d32f2f', weight: 3, opacity: .55}).addTo(mapaLeaflet);
       const dot = L.divIcon({className: '', iconSize: [10, 10], html: '<div class="ponto-trajeto"></div>'});
@@ -1007,10 +1090,8 @@ function mostrarMapa(d){
         acc = (acc + seg) % 15;
       }
       rota.forEach(c => latlngs.push(c));
-      mapaLeaflet.fitBounds(latlngs, {padding: [30, 30], maxZoom: 19});
-    } else {
-      mapaLeaflet.setView(latlngs[0], 18);
     }
+    mapaLeaflet.fitBounds(latlngs, {padding: [30, 30], maxZoom: 19});
   }
 }
 function mostrarCdoe(d, numero){
