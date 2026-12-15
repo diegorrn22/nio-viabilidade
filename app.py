@@ -641,6 +641,71 @@ def api_viabilidade():
                         "confirmada pelo geolocalizador: confira no mapa/foto da fachada "
                         "antes de jogar. Sem confirmação, não abre automaticamente.")
 
+    # Pontinhos no mapa: numerações atendidas (vermelho), casa do cliente
+    # (azul) e fachada da CDOE mais próxima (laranja). CDOE física não tem
+    # coordenada no DFV: o ponto laranja é a fachada mais perto dela, dito
+    # na tela. Distância de caminho (rua) via OSRM quando há coordenadas;
+    # só é "confirmada" com número exato na base dos dois lados.
+    pontos = []
+    if geo and numero:
+        pontos.append({"numero": numero, "tipo": "cliente",
+                       "lat": geo["lat"], "lon": geo["lon"],
+                       "preciso": geo["preciso"]})
+    perto_codigo = (resultado.get("cdoe_mais_proxima") or {}).get("codigo", "")
+    perto_num = str(_num_int((resultado.get("cdoe_mais_proxima") or {}).get(
+        "numero_mais_proximo", "")) or "")
+    if alvo_num is not None and numeros_via:
+        proximos_nums = sorted(
+            numeros_via, key=lambda n: abs((_num_int(n) or 10**9) - alvo_num))[:15]
+    else:
+        proximos_nums = numeros_via[:15]
+    vistos_nums = set()
+    for n in proximos_nums:
+        num_n = str(_num_int(n) or "")
+        if not num_n or num_n in vistos_nums or num_n == numero:
+            continue
+        vistos_nums.add(num_n)
+        busca_n = ", ".join(x for x in [
+            f"{rua_final} {num_n}".strip(), bairro_final,
+            f"{cidade}/{uf}".strip("/"), "Brasil"] if x)
+        geo_n = geocodificar(busca_n, num_n)
+        if geo_n:
+            pontos.append({
+                "numero": num_n,
+                "tipo": "cdoe" if num_n == perto_num else "atendido",
+                "codigo": perto_codigo if num_n == perto_num else "",
+                "lat": geo_n["lat"], "lon": geo_n["lon"],
+                "preciso": geo_n["preciso"]})
+    resultado["pontos_mapa"] = pontos
+    resultado["rota_caminho"] = []
+    resultado["distancia_caminho_m"] = None
+    resultado["distancia_caminho_confirmada"] = False
+    pt_cliente = next((x for x in pontos if x["tipo"] == "cliente"), None)
+    pt_cdoe = None if resultado["numero_na_lista"] else next(
+        (x for x in pontos if x["tipo"] == "cdoe"), None)
+    if pt_cliente and pt_cdoe and (pt_cliente["lat"], pt_cliente["lon"]) != (pt_cdoe["lat"], pt_cdoe["lon"]):
+        try:
+            rr = requests.get(
+                "https://router.project-osrm.org/route/v1/foot/"
+                f"{pt_cdoe['lon']},{pt_cdoe['lat']};{pt_cliente['lon']},{pt_cliente['lat']}",
+                params={"overview": "full", "geometries": "geojson"}, timeout=10)
+            rotas_osrm = rr.json().get("routes") or []
+            if rotas_osrm:
+                resultado["distancia_caminho_m"] = int(round(rotas_osrm[0]["distance"]))
+                resultado["rota_caminho"] = [
+                    [c[1], c[0]] for c in rotas_osrm[0]["geometry"]["coordinates"]]
+                resultado["distancia_caminho_confirmada"] = bool(
+                    pt_cliente["preciso"] and pt_cdoe["preciso"])
+        except Exception:
+            pass
+    if (resultado["distancia_caminho_m"] is None and pt_cliente and pt_cdoe
+            and (pt_cliente["lat"], pt_cliente["lon"]) != (pt_cdoe["lat"], pt_cdoe["lon"])):
+        resultado["distancia_caminho_m"] = haversine_m(pt_cliente, pt_cdoe)
+        resultado["rota_caminho"] = [[pt_cdoe["lat"], pt_cdoe["lon"]],
+                                     [pt_cliente["lat"], pt_cliente["lon"]]]
+        resultado["distancia_caminho_confirmada"] = bool(
+            pt_cliente["preciso"] and pt_cdoe["preciso"])
+
     # Mapa com os dois pontos: casa do cliente -> fachada mais próxima
     cand_final = resultado.get("fachada_indicada") or resultado.get("fachada_candidata")
     if cand_final and numero and str(_num_int(cand_final)) != numero and rua_final:
@@ -744,6 +809,7 @@ PAGINA = """<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Infinity — Consulte a viabilidade NIO Fibra</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 body{font-family:system-ui,sans-serif;background:#061a33;color:#fff;margin:0;padding:20px}
 .card{max-width:520px;margin:auto;background:#0b2a52;border-radius:16px;padding:24px}
@@ -759,6 +825,10 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 .chip{display:inline-block;background:#0b2a52;border:2px solid #3d6ea5;border-radius:999px;padding:4px 10px;margin:3px;font-weight:700}
 .chip.perto{border-color:#ffb020}.chip.exato{background:#0a5c2e;border-color:#25d366}
 .cdoe{border-top:1px solid #3d6ea5;padding:8px 0}.cdoe:first-of-type{border-top:0}
+#mapaCaminho{height:340px;border-radius:12px;margin-top:10px;z-index:0}
+.ponto{border-radius:50%;border:2px solid #fff;color:#fff;font-weight:800;text-align:center;line-height:26px;font-size:11px;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.ponto.atendido{background:#d32f2f}.ponto.cliente{background:#1565c0;width:34px!important;height:34px!important;line-height:32px}
+.ponto.cdoe{background:#ff7a00;width:34px!important;height:34px!important;line-height:32px}
 </style></head><body><div class="card">
 <h1>Infinity</h1><p>NIO Fibra</p>
 <div class="plano">600 mega — R$ 110/mês</div>
@@ -804,6 +874,7 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 <button onclick="enviarLead()">Me avisa quando chegar</button>
 </div>
 </div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 let dadosEndereco = {};
 const MODO_VENDEDOR = false;
@@ -852,13 +923,58 @@ async function carregarRuas(cep){
   } catch (_) { ruasTimer = setTimeout(() => carregarRuas(cep), 6000); }
 }
 function ruaAtual(){ return $('rua').value.trim() || dadosEndereco.logradouro || ''; }
+let mapaLeaflet = null;
 function mostrarMapa(d){
   let h = '';
+  const pontos = d.pontos_mapa || [];
+  if (pontos.length) {
+    const dc = d.distancia_caminho_m;
+    h += '<p><strong>Caminho: CDOE mais próxima → sua casa</strong>' +
+      (dc == null && pontos.some(p=>p.tipo==='cdoe') ? '<br>Distância real ainda não confirmada pelo geolocalizador (base sem o número exato): caminho tracejado é esquemático, confira no mapa/foto. Só libera venda com distância real confirmada até 150m.' : '') +
+      (dc != null ? '<br>Distância pelo caminho: <strong>' + esc(dc) + 'm</strong> ' +
+        (d.distancia_caminho_confirmada
+          ? (dc <= 150 ? '✅ dentro dos 150m (confirmada)' : '❌ acima de 150m (confirmada)')
+          : '(estimada pelo geolocalizador — confira no mapa; só libera com distância real confirmada até 150m)') : '') +
+      '<br><small>🔴 pontinhos vermelhos = numerações com viabilidade · 🟠 laranja = fachada da CDOE mais próxima (a caixa física não tem coordenada no DFV) · 🔵 azul = sua casa</small></p>' +
+      '<div id="mapaCaminho"></div>';
+  }
   if (d.mapa_embed) h += '<p><strong>' + (d.mapa_rota_url ? 'Mapa: sua casa → fachada mais próxima' : 'Mapa do endereço') + '</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.mapa_embed) + '"></iframe>';
   if (d.mapa_rota_url) h += '<a class="btn" target="_blank" href="' + esc(d.mapa_rota_url) + '">Ver distância no Google Maps</a>';
   if (d.streetview_embed) h += '<p><strong>Foto da fachada (Street View, quando disponível — confira o número)</strong></p><iframe class="mapa" loading="lazy" src="' + esc(d.streetview_embed) + '"></iframe>';
   h += '<a class="btn" target="_blank" href="' + esc(d.streetview_url || d.mapa_url) + '">Abrir fachada no Google Maps</a>';
   $('mapaBox').innerHTML = h;
+  if (pontos.length && window.L && $('mapaCaminho')) {
+    if (mapaLeaflet) { mapaLeaflet.remove(); mapaLeaflet = null; }
+    mapaLeaflet = L.map('mapaCaminho');
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      {attribution: '© OpenStreetMap'}).addTo(mapaLeaflet);
+    const latlngs = []; const posTipo = {};
+    // pontinhos com mesma coordenada: espalha em círculo pra não esconder
+    const vistos = {};
+    pontos.forEach(p => {
+      const chave = p.lat.toFixed(5) + ',' + p.lon.toFixed(5);
+      const k = vistos[chave] = (vistos[chave] || 0) + 1;
+      let lat = p.lat, lon = p.lon;
+      if (k > 1) { const a = (k - 1) * 2.4; lat += 0.00012 * Math.sin(a); lon += 0.00012 * Math.cos(a); }
+      const tam = p.tipo === 'atendido' ? 28 : 36;
+      const icone = L.divIcon({className: '', iconSize: [tam, tam],
+        html: '<div class="ponto ' + p.tipo + '" style="width:' + tam + 'px;height:' + tam + 'px">' + esc(p.numero) + '</div>'});
+      const rotulo = p.tipo === 'cliente' ? 'Sua casa: nº ' + p.numero
+        : p.tipo === 'cdoe' ? 'CDOE mais próxima' + (p.codigo ? ' ' + p.codigo : '') + ' — fachada nº ' + p.numero
+        : 'Numeração com viabilidade: nº ' + p.numero;
+      L.marker([lat, lon], {icon: icone}).addTo(mapaLeaflet).bindPopup(rotulo);
+      latlngs.push([lat, lon]); posTipo[p.tipo] = [lat, lon];
+    });
+    if ((d.rota_caminho || []).length <= 1 && posTipo.cdoe && posTipo.cliente) {
+      L.polyline([posTipo.cdoe, posTipo.cliente],
+        {color: '#d32f2f', weight: 5, dashArray: '8 6'}).addTo(mapaLeaflet);
+    }
+    if ((d.rota_caminho || []).length > 1) {
+      L.polyline(d.rota_caminho, {color: '#d32f2f', weight: 5, dashArray: '8 6'}).addTo(mapaLeaflet);
+      d.rota_caminho.forEach(c => latlngs.push(c));
+    }
+    mapaLeaflet.fitBounds(latlngs, {padding: [30, 30], maxZoom: 18});
+  }
 }
 function mostrarCdoe(d, numero){
   const box = $('cdoeBox');
