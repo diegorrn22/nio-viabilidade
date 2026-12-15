@@ -52,10 +52,15 @@ except Exception:
 
 
 def canal_de(fonte):
-    return "vendedor" if str(fonte or "").strip().lower().startswith("vendedor") else "cliente"
+    f = str(fonte or "").strip().lower()
+    if f.startswith("teste"):
+        return "teste"
+    return "vendedor" if f.startswith("vendedor") else "cliente"
 
 
 def registrar(tipo, detalhe="", canal="cliente"):
+    if canal == "teste":
+        return
     STATS[(canal, tipo)] += 1
     EVENTOS.append({"t": int(time.time()), "tipo": tipo, "detalhe": detalhe, "canal": canal})
     del EVENTOS[:-500]
@@ -472,7 +477,11 @@ def api_viabilidade():
     bairro = request.args.get("bairro", "").strip()[:60]
     cidade_uf = request.args.get("cidade", "").strip()[:60]
     if len(cep) != 8:
-        return jsonify(ok=False, erro="CEP inválido."), 400
+        if request.args.get("origem") == "site":
+            registrar("erro_consulta", "cep_incompleto",
+                      canal_de(request.args.get("fonte", "")))
+        return jsonify(ok=False, erro="Confere o CEP: ele precisa ter 8 dígitos. "
+                       "Isso não é falta de viabilidade, é só o CEP incompleto."), 400
 
     base = viacep_cep(cep)
     cidade = cidade_uf.split("/")[0].strip() or base.get("localidade", "")
@@ -886,8 +895,12 @@ def api_evento():
     tipo = request.args.get("tipo", "")[:40]
     fonte = (request.args.get("fonte", "") or request.args.get("detalhe", ""))[:20]
     canal = canal_de(fonte)
-    if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta"):
-        registrar(tipo, request.args.get("detalhe", "")[:80], canal)
+    if tipo in ("visita", "clique_whatsapp", "clique_lead", "ficha_consulta",
+                "cep_completo", "clicou_consultar", "erro_consulta"):
+        ua = (request.headers.get("User-Agent") or "").lower()
+        if tipo == "visita" and any(b in ua for b in ("bot", "crawl", "headless", "spider")):
+            return jsonify(ok=True, ignorado="bot")
+        registrar(tipo, (request.args.get("detalhe", "") or fonte)[:80], canal)
     if tipo in ("clique_whatsapp", "clique_lead"):
         novo = {"t": int(time.time()), "tipo": tipo,
                 "nome": request.args.get("nome", "")[:80],
@@ -930,6 +943,8 @@ def api_stats():
         vermelho_lead=sum(1 for l in leads if str(l.get("plano", "")).startswith("VERMELHO")),
         taxa_consulta_pct=round(100 * consultas / visitas, 1) if visitas else 0,
         taxa_contato_pct=round(100 * contatos / consultas, 1) if consultas else 0,
+        cep_completo=conta("cep_completo"), cliques_consultar=conta("clicou_consultar"),
+        erros_consulta=conta("erro_consulta"),
         ultimos=eventos[-30:], leads=list(reversed(leads[-50:])),
     )
 
@@ -945,7 +960,7 @@ def vendedor():
         "const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace(
         "Infinity — Consulte a viabilidade NIO Fibra",
         "Infinity Vendedor — Consulte e venda NIO Fibra").replace(
-        "<h1>Infinity</h1><p>NIO Fibra</p>",
+        "<h1>Infinity</h1><p>NIO Fibra — parceiro oficial. Consulte em 10 segundos, sem compromisso: a consulta não gera cobrança.</p>",
         "<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte e venda. Comissão: 600 R$240 | "
         "800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! CDOI só o próprio "
         "condomínio; CDOE só fachada livre com distância confirmada até 150m.</p>")
@@ -982,32 +997,33 @@ a.btn{display:block;text-align:center;background:#25d366;color:#fff;padding:14px
 .numerao{font-size:2rem;font-weight:900;line-height:1.1}
 iframe.mapa.grande{height:330px}
 </style></head><body><div class="card">
-<h1>Infinity</h1><p>NIO Fibra</p>
-<div class="plano">600 mega — R$ 110/mês</div>
-<div class="plano">800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</div>
-<div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
-<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
-<a href="#cep" onclick="document.getElementById('cep').focus()" class="btn">Consultar e fechar hoje</a>
-<label>Seu nome</label><input id="nomeTopo" placeholder="Nome">
-<label>Seu WhatsApp (pra gente te chamar se der via)</label><input id="telefoneTopo" inputmode="tel" placeholder="(21) 99999-9999">
-<label>CEP</label><input id="cep" inputmode="numeric" placeholder="00000-000">
-<label>Nome da rua</label><input id="rua" list="ruasViaveis" placeholder="Ex.: Rua Pio X (obrigatório se o CEP for único da cidade)">
+<h1>Infinity</h1><p>NIO Fibra — parceiro oficial. Consulte em 10 segundos, sem compromisso: a consulta não gera cobrança.</p>
+<label>Seu CEP</label><input id="cep" inputmode="numeric" autocomplete="postal-code" placeholder="00000-000">
+<label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123 (ou quadra/lote/bloco)">
+<div id="endereco"></div>
+<div id="ruaBox" style="display:none">
+<label>Sua rua</label><input id="rua" list="ruasViaveis" placeholder="Escolha sua rua na lista abaixo">
 <datalist id="ruasViaveis"></datalist>
+</div>
 <div id="ruasBox" style="display:none">
 <label>Ruas com viabilidade nessa cidade (escolha a sua)</label>
 <select id="ruaSelect" onchange="escolherRua()"><option value="">Buscando ruas no DFV…</option></select>
 <div id="ruasStatus"></div>
 </div>
-<label>Número / Quadra / Lote / Bloco</label><input id="numero" placeholder="123 ou Qd 5 Lt 10 Bloco B">
-<label>Complemento / Casa / Bloco / Apartamento</label><input id="complemento" placeholder="Casa 2, apto, fundos">
-<div id="endereco"></div>
-<button onclick="consultar()">Consultar viabilidade</button>
+<label>Complemento (opcional)</label><input id="complemento" placeholder="Casa 2, apto, fundos — só se tiver">
+<button id="btnConsultar" onclick="consultar()">Ver se tem viabilidade</button>
+<div class="plano">600 mega — R$ 110/mês</div>
+<div class="plano">800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</div>
+<div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
+<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
 <div id="resultado"></div>
 <div id="mapaBox"></div>
 <div id="cdoeBox"></div>
 <div id="fechar" style="display:none">
+<p><strong>Deu viabilidade!</strong> Deixa seu nome e WhatsApp que a gente te chama pra fechar — ou envia direto pelo botão abaixo.</p>
 <label>Seu nome</label><input id="nome" placeholder="Nome completo">
-<label>Seu telefone / WhatsApp</label><input id="telefone" inputmode="tel" placeholder="(21) 99999-9999">
+<label>Seu WhatsApp</label><input id="telefone" inputmode="tel" placeholder="(21) 99999-9999" onchange="registrarLeadVerde()">
+<button type="button" onclick="registrarLeadVerde(true)" style="background:#25d366">Deixar meu WhatsApp pra me chamarem</button>
 <label>CPF</label><input id="cpf" inputmode="numeric" placeholder="000.000.000-00">
 <label>E-mail</label><input id="email" type="email" placeholder="voce@email.com">
 <label>Plano desejado</label>
@@ -1022,7 +1038,8 @@ iframe.mapa.grande{height:330px}
 <button onclick="enviar()">Enviar e fechar pelo WhatsApp</button>
 </div>
 <div id="lead" style="display:none">
-<label>Seu telefone / WhatsApp</label><input id="telefoneLead" inputmode="tel" placeholder="(21) 99999-9999">
+<label>Seu nome</label><input id="nomeLead" placeholder="Nome">
+<label>Seu WhatsApp (avisamos quando chegar)</label><input id="telefoneLead" inputmode="tel" placeholder="(21) 99999-9999">
 <button onclick="enviarLead()">Me avisa quando chegar</button>
 </div>
 </div>
@@ -1032,23 +1049,34 @@ let dadosEndereco = {};
 const MODO_VENDEDOR = false;
 let fachadaIndicada = ''; let cdoesRota = []; let ultimoResultado = {};
 const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || (location.pathname.startsWith('/vendedor') ? 'vendedor' : '');
-fetch('/api/evento?tipo=visita&fonte=' + encodeURIComponent(FONTE) + '&detalhe=' + encodeURIComponent(FONTE));
+function evento(tipo, detalhe){ fetch('/api/evento?tipo=' + tipo + '&fonte=' + encodeURIComponent(FONTE) + '&detalhe=' + encodeURIComponent(detalhe || FONTE)); }
+try { if (!sessionStorage.getItem('nio_visita')) { sessionStorage.setItem('nio_visita','1'); evento('visita'); } } catch (_) { evento('visita'); }
 const $ = id => document.getElementById(id);
 const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let cepCompletoRegistrado = '';
 $('cep').addEventListener('input', async e => {
-  const cep = e.target.value.replace(/\\D/g,'');
+  const cep = e.target.value.replace(/\\D/g,'').slice(0,8);
+  e.target.value = cep.length > 5 ? cep.slice(0,5) + '-' + cep.slice(5) : cep;
   if (cep.length !== 8) return;
+  if (cepCompletoRegistrado !== cep) { cepCompletoRegistrado = cep; evento('cep_completo', cep.slice(0,5)); }
   try {
     const r = await fetch('https://viacep.com.br/ws/' + cep + '/json/');
     const d = await r.json();
     if (!d.erro) {
       dadosEndereco = d;
-      if (d.logradouro && !$('rua').value) $('rua').value = d.logradouro;
-      $('endereco').innerHTML = '<p><strong>' + esc(d.logradouro || 'CEP único da cidade — escolha sua rua na lista abaixo') + '</strong> — ' +
+      if (d.logradouro) { $('rua').value = d.logradouro; $('ruaBox').style.display = 'none'; $('ruasBox').style.display = 'none'; }
+      else { $('ruaBox').style.display = 'block'; carregarRuas(cep); }
+      $('endereco').innerHTML = '<p>📍 <strong>' + esc(d.logradouro || 'Escolha sua rua na lista abaixo') + '</strong> — ' +
         esc(d.bairro) + ', ' + esc(d.localidade) + '/' + esc(d.uf) + '</p>';
-      if (!d.logradouro) carregarRuas(cep); else $('ruasBox').style.display = 'none';
+      $('numero').focus();
+    } else {
+      $('endereco').innerHTML = '<p>⚠️ Não achei esse CEP. Confere os números e tenta de novo — isso não quer dizer que não tem fibra.</p>';
+      evento('erro_consulta', 'cep_nao_encontrado');
     }
-  } catch (_) {}
+  } catch (_) {
+    $('endereco').innerHTML = '<p>⚠️ Falha de conexão ao buscar o CEP. Tenta de novo em instantes.</p>';
+    evento('erro_consulta', 'viacep_falha');
+  }
 });
 
 let ruasTimer = null;
@@ -1202,23 +1230,48 @@ async function consultar() {
   const cep = $('cep').value.replace(/\\D/g,'');
   const numero = ($('numero').value.match(/\\d+/)||[''])[0];
   const box = $('resultado');
-  box.style.display = 'block'; box.className = ''; box.textContent = 'Consultando DFV + mapa…';
+  evento('clicou_consultar', cep.slice(0,5));
+  box.style.display = 'block';
+  if (cep.length !== 8) {
+    box.className = 'nao';
+    box.innerHTML = '<strong>Confere o CEP:</strong> faltam dígitos (são 8 números). Isso não é falta de viabilidade — completa o CEP e consulta de novo.';
+    evento('erro_consulta', 'cep_incompleto'); $('cep').focus(); return;
+  }
+  if (!numero) {
+    box.className = 'nao';
+    box.innerHTML = '<strong>Falta o número da casa.</strong> Sem número não dá pra confirmar a fachada — coloca o número e consulta de novo.';
+    evento('erro_consulta', 'sem_numero'); $('numero').focus(); return;
+  }
+  const btn = $('btnConsultar'); btn.disabled = true; btn.textContent = 'Consultando…';
+  box.className = ''; box.textContent = 'Consultando DFV + mapa da sua fachada…';
   $('mapaBox').innerHTML = ''; $('cdoeBox').style.display = 'none';
   const qs = '/api/viabilidade?origem=site&cep=' + cep + '&numero=' + numero +
     '&rua=' + encodeURIComponent(ruaAtual()) +
     '&cidade=' + encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||'')) +
     '&bairro=' + encodeURIComponent(dadosEndereco.bairro||'') +
     '&fonte=' + encodeURIComponent(FONTE);
-  const r = await fetch(qs);
-  const d = await r.json();
+  let d;
+  try {
+    const r = await fetch(qs);
+    d = await r.json();
+  } catch (_) {
+    btn.disabled = false; btn.textContent = 'Ver se tem viabilidade';
+    box.className = 'nao';
+    box.innerHTML = '<strong>Falha de conexão na consulta.</strong> Tenta de novo em instantes — isso não quer dizer que não tem fibra no seu endereço.';
+    evento('erro_consulta', 'rede'); return;
+  }
+  btn.disabled = false; btn.textContent = 'Ver se tem viabilidade';
+  if (!d.ok) {
+    box.className = 'nao';
+    box.innerHTML = '<strong>' + esc(d.erro || 'Não consegui consultar agora. Tenta de novo.') + '</strong>';
+    evento('erro_consulta', 'servidor'); return;
+  }
   ultimoResultado = d;
   mostrarCdoe(d, numero);
   mostrarMapa(d);
   const deuVia = d.ok && d.numero_na_lista;
   fachadaIndicada = d.fachada_indicada || ''; cdoesRota = d.cdoes || [];
   if (deuVia) {
-    $('nome').value=$('nomeTopo').value; $('telefone').value=$('telefoneTopo').value;
-    if($('telefoneTopo').value.replace(/\\D/g,'').length>=10){fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));}
     box.className = 'ok';
     box.innerHTML = '<strong>✓ Tem viabilidade no seu endereço!</strong><br>' + esc(d.endereco) +
       '<br>Número da fachada confirmado: <strong>' + esc(numero) + '</strong>' +
@@ -1230,7 +1283,6 @@ async function consultar() {
     box.innerHTML = '<strong>Número fora da fachada, mas tem fachada livre confirmada até 150m.</strong><br>' +
       'Fachada indicada pra jogar: <strong>' + esc(d.fachada_indicada) + '</strong> — distância confirmada: <strong>' + esc(d.distancia_m) + 'm</strong><br>' +
       'CDO(s): ' + esc(cdoesRota.join(', ')) + '<br>Confira no mapa/foto e preencha a ficha abaixo.';
-    $('nome').value = $('nomeTopo').value; $('telefone').value = $('telefoneTopo').value;
     $('fechar').style.display = 'block'; $('lead').style.display = 'none';
   } else {
     box.className = 'nao';
@@ -1243,7 +1295,6 @@ async function consultar() {
       : '<strong>Sem viabilidade confirmada no seu número.</strong><br>Confira sua casa no mapa/foto da fachada abaixo, confirme rua/número/quadra/lote/complemento e deixe seu telefone que a gente confere e te avisa.')
       + extra;
     $('fechar').style.display = 'none'; $('lead').style.display = 'block';
-    if($('telefoneTopo').value.replace(/\\D/g,'').length>=10){$('telefoneLead').value=$('telefoneTopo').value;fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneTopo').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));}
   }
 }
 function enderecoMsg(){
@@ -1251,7 +1302,17 @@ function enderecoMsg(){
     ' - ' + (dadosEndereco.bairro || '') + ', ' +
     (dadosEndereco.localidade || '') + '/' + (dadosEndereco.uf || '');
 }
+let leadVerdeRegistrado = '';
+function registrarLeadVerde(avisar) {
+  const tel = $('telefone').value.replace(/\\D/g,'');
+  if (tel.length < 10) { if (avisar) { $('telefone').focus(); alert('Coloca seu WhatsApp com DDD pra gente te chamar.'); } return; }
+  if (leadVerdeRegistrado === tel) { if (avisar) alert('Pronto! A gente te chama no WhatsApp.'); return; }
+  leadVerdeRegistrado = tel;
+  fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERDE sem clique - chamar cliente')+'&fonte='+encodeURIComponent(FONTE));
+  if (avisar) alert('Pronto! A gente te chama no WhatsApp pra fechar.');
+}
 function enviar() {
+  registrarLeadVerde();
   fetch('/api/evento?tipo=clique_whatsapp&nome='+encodeURIComponent($('nome').value)+'&telefone='+encodeURIComponent($('telefone').value)+'&plano='+encodeURIComponent($('plano').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&fonte='+encodeURIComponent(FONTE));
   const msg = 'Olá! Consultei a viabilidade da NIO Fibra, deu via e quero fechar. ' +
     'Nome: ' + $('nome').value + '. Telefone/WhatsApp: ' + $('telefone').value +
@@ -1262,7 +1323,7 @@ function enviar() {
   window.open('https://wa.me/""" + WHATSAPP + """?text=' + encodeURIComponent(msg), '_blank');
 }
 function enviarLead() {
-  fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeTopo').value)+'&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));
+  fetch('/api/evento?tipo=clique_lead&nome='+encodeURIComponent($('nomeLead').value)+'&telefone='+encodeURIComponent($('telefoneLead').value)+'&cep='+encodeURIComponent($('cep').value)+'&cidade='+encodeURIComponent((dadosEndereco.localidade||'')+'/'+(dadosEndereco.uf||''))+'&plano='+encodeURIComponent('VERMELHO sem via - avisar quando chegar')+'&fonte='+encodeURIComponent(FONTE));
   const msg = 'Olá! Consultei a NIO Fibra e ainda não tem viabilidade confirmada no meu endereço. ' +
     'Me avisa quando chegar? Telefone/WhatsApp: ' + $('telefoneLead').value +
     '. Endereço: ' + enderecoMsg() + '. CEP: ' + $('cep').value + '.';
