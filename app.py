@@ -1003,6 +1003,19 @@ PAGINA = """<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Infinity — Consulte a viabilidade NIO Fibra</title>
+<!-- Meta Pixel 692064803705641: sem dados pessoais nos eventos (sem nome/telefone/CEP/CPF/e-mail) -->
+<script>
+!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
+n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;
+t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,
+document,'script','https://connect.facebook.net/en_US/fbevents.js');
+fbq('set', 'autoConfig', false, '692064803705641');
+fbq('init', '692064803705641');
+fbq('track', 'PageView');
+</script>
+<noscript><img height="1" width="1" style="display:none" alt=""
+src="https://www.facebook.com/tr?id=692064803705641&ev=PageView&noscript=1"></noscript>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 body{font-family:system-ui,sans-serif;background:#061a33;color:#fff;margin:0;padding:20px}
@@ -1108,6 +1121,13 @@ const MODO_VENDEDOR = false;
 let fachadaIndicada = ''; let cdoesRota = []; let ultimoResultado = {};
 const FONTE = new URLSearchParams(location.search).get('fonte') || new URLSearchParams(location.search).get('utm_source') || (location.pathname.startsWith('/vendedor') ? 'vendedor' : '');
 function evento(tipo, detalhe){ fetch('/api/evento?tipo=' + tipo + '&fonte=' + encodeURIComponent(FONTE) + '&detalhe=' + encodeURIComponent(detalhe || FONTE)); }
+// Meta Pixel: só nome do evento + categoria do canal. NUNCA nome/telefone/CEP/CPF/e-mail/endereço.
+function pixelEvento(nome, conteudo){
+  try { if (window.fbq) fbq('track', nome, {
+    content_name: conteudo,
+    content_category: MODO_VENDEDOR ? 'vendedor' : 'cliente'
+  }); } catch (_) {}
+}
 try { if (!sessionStorage.getItem('nio_visita')) { sessionStorage.setItem('nio_visita','1'); evento('visita'); } } catch (_) { evento('visita'); }
 const $ = id => document.getElementById(id);
 const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1300,6 +1320,7 @@ async function consultar() {
     box.innerHTML = '<strong>Falta o número da casa.</strong> Sem número não dá pra confirmar a fachada — coloca o número e consulta de novo.';
     evento('erro_consulta', 'sem_numero'); $('numero').focus(); return;
   }
+  pixelEvento('Search', 'consulta_cep');
   const btn = $('btnConsultar'); btn.disabled = true; btn.textContent = 'Consultando…';
   box.className = ''; box.textContent = 'Consultando DFV + mapa da sua fachada…';
   $('mapaBox').innerHTML = ''; $('cdoeBox').style.display = 'none';
@@ -1364,6 +1385,7 @@ function enderecoMsg(){
 const WHATSAPP_NUMERO = '""" + WHATSAPP + """';
 let verdeAtivo = false;
 let leadVerdeAssinatura = '';
+let leadPixelAssinatura = '';
 let leadVerdeTimer = null;
 let observadorFechar = null;
 function cidadeAtual(){
@@ -1445,6 +1467,11 @@ async function registrarLeadVerde(avisar) {
   try {
     await fetch('/api/evento?' + parametrosLead('clique_lead', 'VERDE sem clique - ' + planoAtual()),
       {keepalive: true});
+    const assinaturaPixel = telefoneDigitos('telefone') + '|' + $('cep').value;
+    if (verdeAtivo && leadPixelAssinatura !== assinaturaPixel) {
+      leadPixelAssinatura = assinaturaPixel;
+      pixelEvento('Lead', 'lead_verde');
+    }
     $('statusLead').textContent = avisar
       ? '✓ Pronto! A gente te chama no WhatsApp pra fechar.'
       : '✓ WhatsApp recebido — já fica registrado pra te chamarmos.';
@@ -1459,6 +1486,7 @@ async function pedirLigacao(){
   await registrarLeadVerde(true);
 }
 async function enviar() {
+  pixelEvento('Contact', 'clique_whatsapp_verde');
   const janela = window.open('', '_blank');
   const plano = planoAtual();
   const registro = (async () => {
@@ -1478,6 +1506,7 @@ async function enviar() {
   if (janela) janela.location.href = url; else window.location.href = url;
 }
 function enviarLead() {
+  pixelEvento('Contact', 'clique_whatsapp_sem_via');
   const params = new URLSearchParams({
     tipo:'clique_lead', nome:$('nomeLead').value.trim(), telefone:$('telefoneLead').value,
     plano:'VERMELHO sem via - avisar quando chegar', cep:$('cep').value,
