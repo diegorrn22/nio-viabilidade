@@ -99,7 +99,7 @@ def _consultar_dfv_sem_cache(cep: str) -> dict:
     if not bubbles:
         return {"ok": True, "viavel": False, "detalhe": "Sem fachadas para este CEP.",
                 "numeros": [], "cdoes": [], "todos_cdoes": [], "tipo_rota": "",
-                "pode_proximidade": False, "hp_livres": 0, "endereco": "", "bairro_cidade": ""}
+                "pode_proximidade": False, "hp_livres": None, "hp_fonte": "nao_registrado", "total_fachadas": None, "endereco": "", "bairro_cidade": ""}
     bruto = "\n".join(
         re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", b)).strip() for b in bubbles)
     bruto = bruto.replace("*", "")
@@ -120,24 +120,65 @@ def _consultar_dfv_sem_cache(cep: str) -> dict:
     livres = [n for n in numeros if not n.startswith("~~")]
     todos_cdoes = list(dict.fromkeys(re.findall(r"CDO[EI]-[A-Z0-9]+", bruto)))
     cdoes = todos_cdoes[:20]
-    tem_cdoi = any(c.startswith("CDOI") for c in cdoes)
-    tem_cdoe = any(c.startswith("CDOE") for c in cdoes)
+    tem_cdoi = any(c.startswith("CDOI") for c in todos_cdoes)
+    tem_cdoe = any(c.startswith("CDOE") for c in todos_cdoes)
     hp = re.search(r"Livres:\s*(\d+)", bruto)
+    total_fach = re.search(r"Total de fachadas listadas:\s*(\d+)", bruto)
+    classificacao = re.split(r"\s*[•|]\s*Faixa de Aprova", campo("Classificação"))[0].strip()
+    faixa = re.split(r"\s*✅|\s*Total de fachadas", campo("Faixa de Aprovação"))[0].strip()
     return {
         "ok": True,
         "viavel": bool(livres),
         "endereco": campo("Endereço"),
         "bairro_cidade": campo("Bairro"),
-        "classificacao": campo("Classificação"),
-        "faixa_aprovacao": campo("Faixa de Aprovação"),
+        "classificacao": classificacao,
+        "faixa_aprovacao": faixa,
+        "total_fachadas": int(total_fach.group(1)) if total_fach else None,
         "numeros": livres,
         "cdoes": cdoes,
         "todos_cdoes": todos_cdoes,
         "tipo_rota": "CDOI" if tem_cdoi and not tem_cdoe else ("CDOE" if tem_cdoe and not tem_cdoi else ("MISTA" if cdoes else "")),
         "pode_proximidade": tem_cdoe and not tem_cdoi,
-        "hp_livres": int(hp.group(1)) if hp else len(livres),
+        # HP só é fato quando o DFV escreve "Livres: N". Sem isso,
+        # números livres são outra métrica e não viram HP inventado.
+        "hp_livres": int(hp.group(1)) if hp else None,
+        "hp_fonte": "dfv_livres" if hp else "nao_registrado",
+        "numeros_livres_total": len(livres),
         "resumo": bruto[:2000],
     }
+
+
+def prioridade_divulgacao(d):
+    """Inferência operacional rotulada, separada dos fatos DFV.
+
+    Não libera venda nem proximidade: só ordena onde divulgar usando
+    HP livre registrado, faixa/classificação e tipo de rota do DFV.
+    CDOI/mista não entra como prioridade de rua porque condomínio só
+    atende o próprio condomínio.
+    """
+    hp = d.get("hp_livres")
+    texto = (str(d.get("classificacao", "")) + " " +
+             str(d.get("faixa_aprovacao", ""))).upper()
+    pontos = 0
+    motivos = []
+    if isinstance(hp, int):
+        pontos += 3 if hp >= 100 else 2 if hp >= 30 else 1 if hp > 0 else 0
+        motivos.append(f"HP livre DFV: {hp}")
+    else:
+        motivos.append("HP livre: não registrado")
+    if "ALTO" in texto or "MAIOR QUE 70" in texto:
+        pontos += 3; motivos.append("aprovação DFV alta")
+    elif "50" in texto and "MENOR" not in texto:
+        pontos += 2; motivos.append("aprovação DFV média/alta")
+    elif texto.strip():
+        motivos.append("aprovação DFV baixa/não alta")
+    if d.get("tipo_rota") == "CDOE":
+        pontos += 1; motivos.append("rota CDOE")
+    elif d.get("tipo_rota") in ("CDOI", "MISTA"):
+        pontos -= 2; motivos.append("CDOI/mista: não priorizar rua vizinha")
+    nivel = "ALTA" if pontos >= 6 else "MEDIA" if pontos >= 3 else "BAIXA"
+    return {"nivel_inferencia": nivel, "pontos": pontos, "motivos": motivos,
+            "base": "fato DFV: HP/faixa/classificação/rota; nível é inferência"}
 
 
 def viacep_cep(cep):
@@ -463,10 +504,15 @@ def api_ruas():
         ruas = sorted(
             ({"rua": r["rua"], "bairro": r["bairro"], "fachadas": r["fachadas"]}
              for r in idx["ruas"].values()),
-            key=lambda r: r["rua"])
+            key=lambda r: (-r["fachadas"], r["rua"]))
         return jsonify(ok=True, cep_unico=True, cidade=cidade, uf=uf, ruas=ruas,
                        completo=idx["completo"], processados=idx["processados"],
-                       total_codigos=idx["total_codigos"])
+                       total_codigos=idx["total_codigos"],
+                       classificacao=idx.get("classificacao", ""),
+                       faixa_aprovacao=idx.get("faixa_aprovacao", ""),
+                       hp_livres=idx.get("hp_livres"),
+                       prioridade_divulgacao=prioridade_divulgacao(idx),
+                       nota="ruas ordenadas por fachadas DFV/CDOE; fachada não é HP livre")
 
 
 @app.route("/api/viabilidade")
@@ -878,6 +924,7 @@ def api_viabilidade():
                 f"Distância real confirmada de {resultado['distancia_m']}m, "
                 "acima de 150m: BLOQUEADO, não jogar venda.")
 
+    resultado["prioridade_divulgacao"] = prioridade_divulgacao(resultado)
     deu = bool(resultado["numero_na_lista"])
     if request.args.get("origem") == "site":
         local = str(resultado.get("bairro_cidade", "") or "").strip()
@@ -991,18 +1038,27 @@ def index():
 def vendedor():
     return PAGINA.replace(
         "const MODO_VENDEDOR = false;", "const MODO_VENDEDOR = true;").replace(
-        "Infinity — Consulte a viabilidade NIO Fibra",
+        "NIO Fibra — Consulte seu endereço | Infinity",
         "Infinity Vendedor — Consulte e venda NIO Fibra").replace(
-        "<h1>Infinity</h1><p>NIO Fibra — parceiro oficial. Consulte em 10 segundos, sem compromisso: a consulta não gera cobrança.</p>",
-        "<h1>Infinity Vendedor</h1><p>NIO Fibra — consulte e venda. Comissão: 600 R$240 | "
+        HERO_CLIENTE,
+        "<div class=\"eyebrow\">Infinity • Parceiro oficial NIO Fibra</div>"
+        "<h1>Infinity Vendedor</h1><p class=\"subtitulo\">NIO Fibra — consulte e venda. Comissão: 600 R$240 | "
         "800 R$300 | 1G R$310 | mesh R$320. Instalou, recebeu na hora! CDOI só o próprio "
         "condomínio; CDOE só fachada livre com distância confirmada até 150m.</p>")
 
 
+HERO_CLIENTE = """<div class="eyebrow">Infinity • Parceiro oficial NIO Fibra</div>
+<h1>Internet fibra com instalação grátis</h1>
+<p class="subtitulo">Veja se a <strong>NIO Fibra</strong> atende sua casa. Consulta rápida, sem compromisso e sem cobrança.</p>
+<div class="beneficios" aria-label="Benefícios">
+<span>✓ Instalação grátis</span><span>✓ Modem Wi-Fi incluso</span><span>✓ 1º pagamento em 30 dias</span>
+</div>"""
+
 PAGINA = """<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Infinity — Consulte a viabilidade NIO Fibra</title>
+<title>NIO Fibra — Consulte seu endereço | Infinity</title>
+<meta name="description" content="Consulte a viabilidade da NIO Fibra no seu endereço. Instalação grátis, modem Wi-Fi incluso e primeiro pagamento em 30 dias.">
 <!-- Meta Pixel 692064803705641: sem dados pessoais nos eventos (sem nome/telefone/CEP/CPF/e-mail) -->
 <script>
 !function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
@@ -1018,9 +1074,20 @@ fbq('track', 'PageView');
 src="https://www.facebook.com/tr?id=692064803705641&ev=PageView&noscript=1"></noscript>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
-body{font-family:system-ui,sans-serif;background:#061a33;color:#fff;margin:0;padding:20px}
-.card{max-width:520px;margin:auto;background:#0b2a52;border-radius:16px;padding:24px}
-h1{margin-top:0} label{display:block;margin:14px 0 4px;font-weight:700}
+body{font-family:system-ui,sans-serif;background:#061a33;color:#fff;margin:0;padding:14px}
+.card{max-width:520px;margin:auto;background:#0b2a52;border-radius:18px;padding:22px}
+.eyebrow{color:#ffb020;font-weight:900;letter-spacing:.02em;text-transform:uppercase;font-size:.82rem}
+h1{margin:8px 0 8px;font-size:2rem;line-height:1.08}
+.subtitulo{font-size:1.08rem;line-height:1.45;margin:0 0 14px}
+.beneficios{display:flex;flex-wrap:wrap;gap:7px;margin:0 0 18px}
+.beneficios span{background:#123a6e;border:1px solid #3d6ea5;border-radius:999px;padding:7px 10px;font-weight:800;font-size:.92rem}
+.consulta{background:#071f3d;border:2px solid #ff7a00;border-radius:16px;padding:16px;margin-top:4px}
+.consulta h2{margin:0 0 4px;font-size:1.3rem}.consulta .ajuda{margin:0 0 6px;opacity:.92}
+#cep{font-size:1.35rem;font-weight:800;letter-spacing:.04em;padding:16px}
+#numero{font-size:1.15rem;padding:14px}
+.confianca{text-align:center;margin:10px 0 0;font-size:.94rem;opacity:.94}
+details.complemento{margin-top:14px}details.complemento summary{cursor:pointer;font-weight:700}
+label{display:block;margin:14px 0 4px;font-weight:700}
 input,select{width:100%;padding:12px;border-radius:10px;border:0;font-size:1rem;box-sizing:border-box}
 button{width:100%;padding:16px;margin-top:18px;border:0;border-radius:12px;font-size:1.1rem;font-weight:800;background:#ff7a00;color:#fff;cursor:pointer}
 #resultado{margin-top:16px;padding:14px;border-radius:12px;display:none}
@@ -1058,10 +1125,15 @@ iframe.mapa.grande{height:330px}
 body.com-cta{padding-bottom:104px}
 @media(min-width:560px){.planos{grid-template-columns:1fr 1fr 1fr}.plano-opcao{align-items:flex-start}}
 </style></head><body><div class="card">
-<h1>Infinity</h1><p>NIO Fibra — parceiro oficial. Consulte em 10 segundos, sem compromisso: a consulta não gera cobrança.</p>
-<label>Seu CEP</label><input id="cep" inputmode="numeric" autocomplete="postal-code" placeholder="00000-000">
-<label>Número da casa</label><input id="numero" inputmode="numeric" placeholder="123 (ou quadra/lote/bloco)">
-<div id="endereco"></div>
+""" + HERO_CLIENTE + """
+<div class="consulta">
+<h2>Consulte seu endereço</h2>
+<p class="ajuda">Comece pelo CEP. É só isso pra saber se tem fibra na sua rua.</p>
+<label for="cep">1. Seu CEP</label><input id="cep" inputmode="numeric" autocomplete="postal-code" enterkeyhint="next" placeholder="00000-000">
+<div id="numeroBox" style="display:none">
+<label for="numero">2. Número da casa</label><input id="numero" inputmode="numeric" enterkeyhint="done" placeholder="123 (ou quadra/lote/bloco)">
+</div>
+<div id="endereco" aria-live="polite"></div>
 <div id="ruaBox" style="display:none">
 <label>Sua rua</label><input id="rua" list="ruasViaveis" placeholder="Escolha sua rua na lista abaixo">
 <datalist id="ruasViaveis"></datalist>
@@ -1071,12 +1143,18 @@ body.com-cta{padding-bottom:104px}
 <select id="ruaSelect" onchange="escolherRua()"><option value="">Buscando ruas no DFV…</option></select>
 <div id="ruasStatus"></div>
 </div>
-<label>Complemento (opcional)</label><input id="complemento" placeholder="Casa 2, apto, fundos — só se tiver">
-<button id="btnConsultar" onclick="consultar()">Ver se tem viabilidade</button>
+<details class="complemento"><summary>Complemento (opcional)</summary>
+<label for="complemento">Casa, apartamento, bloco ou fundos</label><input id="complemento" placeholder="Só se tiver">
+</details>
+<button id="btnConsultar" onclick="consultar()">Consultar meu endereço</button>
+<p class="confianca">🔒 Parceiro oficial Infinity • Sem compromisso • A consulta não gera cobrança</p>
+</div>
+<h2>Planos NIO Fibra</h2>
 <div class="plano">600 mega — R$ 110/mês</div>
-<div class="plano">800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</div>
+<div class="plano"><strong>800 mega — R$ 140/mês + chip de 15 GB GRÁTIS</strong></div>
 <div class="plano">1 giga — R$ 170/mês + chip GRÁTIS</div>
-<p>Instalação grátis, modem Wi-Fi incluso, primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!<br><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
+<p>Instalação grátis, modem Wi-Fi incluso e primeiro pagamento só em 30 dias. Instalou, já pode pedir seu chip grátis!</p>
+<p id="ofertaSP" style="display:none"><strong>São Paulo: 800 mega R$ 70, 1 giga R$ 85, 1 giga com rede mesh R$ 130!</strong></p>
 <div id="resultado"></div>
 <div id="fechar" class="captura" style="display:none">
 <h2>✅ Tem viabilidade na sua casa!</h2>
@@ -1132,16 +1210,19 @@ try { if (!sessionStorage.getItem('nio_visita')) { sessionStorage.setItem('nio_v
 const $ = id => document.getElementById(id);
 const esc = s => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let cepCompletoRegistrado = '';
+if (MODO_VENDEDOR) $('numeroBox').style.display = 'block';
 $('cep').addEventListener('input', async e => {
   const cep = e.target.value.replace(/\\D/g,'').slice(0,8);
   e.target.value = cep.length > 5 ? cep.slice(0,5) + '-' + cep.slice(5) : cep;
-  if (cep.length !== 8) return;
+  if (!MODO_VENDEDOR) $('numeroBox').style.display = cep.length === 8 ? 'block' : 'none';
+  if (cep.length !== 8) { $('ofertaSP').style.display = 'none'; return; }
   if (cepCompletoRegistrado !== cep) { cepCompletoRegistrado = cep; evento('cep_completo', cep.slice(0,5)); }
   try {
     const r = await fetch('https://viacep.com.br/ws/' + cep + '/json/');
     const d = await r.json();
     if (!d.erro) {
       dadosEndereco = d;
+      $('ofertaSP').style.display = d.uf === 'SP' ? 'block' : 'none';
       if (d.logradouro) { $('rua').value = d.logradouro; $('ruaBox').style.display = 'none'; $('ruasBox').style.display = 'none'; }
       else { $('ruaBox').style.display = 'block'; carregarRuas(cep); }
       $('endereco').innerHTML = '<p>📍 <strong>' + esc(d.logradouro || 'Escolha sua rua na lista abaixo') + '</strong> — ' +
@@ -1335,12 +1416,12 @@ async function consultar() {
     const r = await fetch(qs);
     d = await r.json();
   } catch (_) {
-    btn.disabled = false; btn.textContent = 'Ver se tem viabilidade';
+    btn.disabled = false; btn.textContent = 'Consultar meu endereço';
     box.className = 'nao';
     box.innerHTML = '<strong>Falha de conexão na consulta.</strong> Tenta de novo em instantes — isso não quer dizer que não tem fibra no seu endereço.';
     evento('erro_consulta', 'rede'); return;
   }
-  btn.disabled = false; btn.textContent = 'Ver se tem viabilidade';
+  btn.disabled = false; btn.textContent = 'Consultar meu endereço';
   if (!d.ok) {
     box.className = 'nao';
     box.innerHTML = '<strong>' + esc(d.erro || 'Não consegui consultar agora. Tenta de novo.') + '</strong>';
